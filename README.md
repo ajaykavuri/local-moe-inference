@@ -1,0 +1,39 @@
+# moe-local-inference
+
+SSD-offloaded Mixture-of-Experts inference for Recursive Flint on a 24 GB Apple Silicon Mac.
+Plan and postconditions: [SPRINTS.md](SPRINTS.md). Spec: `02_moe_local_inference_system.md`.
+
+## Setup
+
+```bash
+uv sync                                   # Python 3.13, mlx, mlx-vlm >= 0.7.10 (Flint support)
+python -m adapters.flint.inspect          # layer map, derived from the checkpoint in the HF cache
+python -m storage.manifest.build          # expert manifest over the original shards (no copy)
+```
+
+Checkpoint: `mlx-community/flint-mixed-3-4bit` @ `b1c3058` (pinned in `configs/flint.yaml`).
+
+## Execution modes (`runtime/mlx/engine.py`)
+
+| mode | experiment | what is resident | memory |
+|---|---|---|---|
+| `resident` | E0 | everything (upstream mlx-vlm) | ~19 GiB, needs `sudo sysctl iogpu.wired_limit_mb=20480` |
+| `offload` | E1 | non-routed weights only; experts `pread` from the shards per MoE call | ~2.5 GiB |
+| `offload-fill` | E0-max | as E1 plus experts admitted until a byte budget | budget + ~2.5 GiB |
+| layer streaming | E0-ref | one layer at a time (`runtime/mlx/layerstream.py`) | ~2 GiB |
+
+## Tests
+
+| tier | command | needs | time |
+|---|---|---|---|
+| T1 synthetic | `uv run pytest -m synthetic` | nothing (builds `flint-tiny`) | ~20 s |
+| T2 layer slice | `uv run pytest -m layer_slice` | checkpoint, <= 6 GB | ~1 min |
+| T3 golden | `uv run pytest -m golden` | golden files from H1.1; **heavy session** | ~30 min |
+
+`uv run pytest` runs T1 + T2 (golden is excluded by default).
+
+## Heavy sessions (G5)
+
+`scripts/h1_1.sh` (raised wired limit) and `scripts/h1_2.sh` (default limit) run Sprint 1's golden
+generation, trace collection, cross-checks and benchmarks with a footprint/swap watchdog on every
+step. Results land in `runs/h1/`, reports in `reports/`.

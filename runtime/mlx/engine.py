@@ -1,0 +1,182 @@
+"""Build a Flint model in one of the Sprint 1 execution modes and run greedy generation.
+
+Modes:
+  resident  E0      upstream mlx-vlm model, every weight resident (needs the raised wired limit
+                    for the real checkpoint).
+  offload   E1      dense/shared/router/attention resident; routed experts demand-read from the
+                    in-place store on every MoE call (NoCache).
+  offload-fill E0-max  as E1 but experts are admitted to memory until a byte budget is full.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+
+import mlx.core as mx
+import numpy as np
+
+from adapters.flint.spec import FlintSpec
+from runtime.mlx.offload import FillUntilBudget, NoCache, OffloadedSwitchGLU, OffloadStats
+from runtime.mlx.routing import RouteRecorder
+from storage.io.store import ExpertStore
+
+MODES = ("resident", "offload", "offload-fill")
+
+
+@dataclass
+class Engine:
+    spec: FlintSpec
+    lm: object
+    mode: str
+    store: ExpertStore | None = None
+    residency: object | None = None
+    stats: OffloadStats = field(default_factory=OffloadStats)
+    phase: dict = field(default_factory=dict)
+    load_s: float = 0.0
+
+
+DEFAULT_MLX_CACHE_LIMIT = 512 * 2**20
+
+
+def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None = None, *,
+                 nocache: bool = True, budget_bytes: int = 0, verify: str = "auto",
+                 mlx_cache_limit: int | None = DEFAULT_MLX_CACHE_LIMIT) -> Engine:
+    """mlx_cache_limit: cap on MLX's freed-buffer cache in offload modes. Slot tensors have a
+    different size on nearly every call, so uncapped the allocator cache grows ~0.25 GB per MoE
+    layer during prefill (measured: 8 GiB by layer 28 of one 512-token chunk); 512 MiB keeps a
+    512-token prefill at ~2.3 GiB footprint."""
+    from mlx_vlm.utils import load_model
+
+    if mode not in MODES:
+        raise ValueError(f"mode must be one of {MODES}")
+    if mode != "resident" and mlx_cache_limit is not None:
+        mx.set_cache_limit(mlx_cache_limit)
+    t0 = time.perf_counter()
+    model = load_model(spec.path, lazy=True)
+    lm = model.language_model
+    eng = Engine(spec=spec, lm=lm, mode=mode)
+    if mode != "resident":
+        if manifest is None:
+            raise ValueError("offload modes need the expert manifest")
+        eng.store = ExpertStore(manifest, spec.path, nocache=nocache, verify=verify)
+        eng.residency = (NoCache(eng.store, eng.stats) if mode == "offload"
+                         else FillUntilBudget(eng.store, eng.stats, budget_bytes))
+        cfg = spec.config
+        for l in spec.moe_layers:
+            block = lm.model.layers[l].mlp
+            quant = {p: spec.proj_quant(l, p) for p in ("gate_proj", "up_proj", "down_proj")}
+            # Replacing the module drops the lazily-loaded stacked expert arrays unread.
+            block.switch_mlp = OffloadedSwitchGLU(l, eng.residency, spec.num_experts, cfg["hidden_size"],
+                                                  cfg["moe_intermediate_size"], quant, eng.phase)
+    mx.eval(lm.parameters())
+    eng.load_s = time.perf_counter() - t0
+    return eng
+
+
+def close_engine(eng: Engine) -> None:
+    """Release file descriptors and MLX buffers held by an engine."""
+    if eng.store is not None:
+        eng.store.close()
+    eng.lm = None
+    eng.residency = None
+    mx.clear_cache()
+
+
+@dataclass
+class GenResult:
+    prompt_ids: list[int]
+    tokens: list[int]
+    topk_ids: np.ndarray            # [T, k] for each generated token
+    topk_logits: np.ndarray         # [T, k] float32
+    routes: dict                    # phase -> (positions, experts, weights)
+    ttft_s: float
+    decode_step_s: list[float]
+    prefill_chunks: int
+    hit_eos: bool
+    kv_bytes: int = 0               # attention KV cache bytes at the end of generation
+    decode_t_ns: list = field(default_factory=list)  # perf_counter_ns at the end of each decode step
+
+    @property
+    def tpot_s(self) -> float:
+        return float(np.mean(self.decode_step_s)) if self.decode_step_s else float("nan")
+
+
+def _logits_last(lm, h) -> mx.array:
+    # LanguageModel.__call__ casts hidden to fp32 before lm_head; we do the same on the last row.
+    return lm.lm_head(h[:, -1:, :].astype(mx.float32))[0, -1]
+
+
+def generate(eng: Engine, prompt_ids: list[int], max_new_tokens: int, *, prefill_chunk: int = 512,
+             topk: int = 8, stop_on_eos: bool = False, record_routes: bool = True) -> GenResult:
+    """Greedy generation. The route hook (if any) is always removed again, even on exceptions or a
+    MemWatch interrupt, so engines can be reused across requests without accumulating wrappers."""
+    rec = RouteRecorder(eng.spec.moe_layers).install(eng.lm) if record_routes else None
+    try:
+        return _generate(eng, rec, prompt_ids, max_new_tokens, prefill_chunk, topk, stop_on_eos)
+    finally:
+        if rec is not None:
+            rec.uninstall()
+
+
+def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk, stop_on_eos) -> GenResult:
+    lm = eng.lm
+    cache = lm.make_cache()
+    eos = set(eng.spec.config.get("eos_token_id") or [])
+    eos = eos if isinstance(eos, set) else {eos}
+
+    toks, tk_ids, tk_vals, steps, t_ns = [], [], [], [], []
+
+    def emit(logits):
+        lv = logits.astype(mx.float32)
+        part = mx.argpartition(-lv, kth=topk - 1)[:topk]
+        vals = lv[part]
+        order = mx.argsort(-vals)
+        ids, vals = part[order], vals[order]
+        nxt = mx.argmax(lv)
+        mx.eval(nxt, ids, vals)
+        toks.append(int(nxt.item()))
+        tk_ids.append(np.array(ids))
+        tk_vals.append(np.array(vals))
+        return toks[-1]
+
+    t0 = time.perf_counter()
+    n_chunks = 0
+    h = None
+    for s in range(0, len(prompt_ids), prefill_chunk):
+        chunk = prompt_ids[s : s + prefill_chunk]
+        eng.phase["phase"] = "prefill"
+        h = lm.model(mx.array([chunk]), cache=cache)
+        last = s + prefill_chunk >= len(prompt_ids)
+        logits = _logits_last(lm, h) if last else None
+        mx.eval([c.state for c in cache] + ([logits] if last else [h]))
+        if rec:
+            rec.flush("prefill", s)
+        n_chunks += 1
+    tok = emit(logits)
+    ttft = time.perf_counter() - t0
+    hit_eos = tok in eos
+
+    pos = len(prompt_ids)
+    for _ in range(max_new_tokens - 1):
+        if stop_on_eos and hit_eos:
+            break
+        ts = time.perf_counter()
+        eng.phase["phase"] = "decode"
+        h = lm.model(mx.array([[tok]]), cache=cache)
+        logits = _logits_last(lm, h)
+        mx.eval(logits)
+        if rec:
+            rec.flush("decode", pos)
+        tok = emit(logits)
+        steps.append(time.perf_counter() - ts)
+        t_ns.append(time.perf_counter_ns())
+        hit_eos = hit_eos or tok in eos
+        pos += 1
+
+    routes = {ph: rec.stacked(ph) for ph in ("prefill", "decode")} if rec else {}
+    kv = sum(a.nbytes for c in cache for a in (c.state if isinstance(c.state, (list, tuple)) else [c.state])
+             if a is not None)
+    return GenResult(prompt_ids=list(prompt_ids), tokens=toks, topk_ids=np.stack(tk_ids), topk_logits=np.stack(tk_vals),
+                     routes=routes, ttft_s=ttft, decode_step_s=steps, prefill_chunks=n_chunks, hit_eos=hit_eos,
+                     kv_bytes=int(kv), decode_t_ns=t_ns)

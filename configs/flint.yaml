@@ -1,0 +1,19 @@
+model:
+  id: mlx-community/flint-mixed-3-4bit
+  revision: b1c305855ae7c3464813815be4dbd544b22c36aa
+  quantization: mixed-3-4bit (routed experts 3-bit g64; attention/shared/dense 4-bit; embeddings 8-bit; router BF16)
+
+manifest: storage/manifest/flint-b1c3058.json
+
+runtime:
+  prefill_chunk: 512        # tokens per prefill forward; prompts longer than this exercise multi-chunk prefill
+  topk_logits: 8            # top-k logits stored per decode step in golden files
+
+store:
+  nocache: true             # F_NOCACHE on expert reads: measure real SSD cost, not the OS page cache
+
+benchmark:
+  # S1.5 latency set: one test-split request per category (incl. one multi-chunk long-context prompt).
+  ids: [general_qa-008, coding-001, math-000, repeated_session-00-t2, long_context-005]
+  max_new_tokens: 64
+  repeats: 5

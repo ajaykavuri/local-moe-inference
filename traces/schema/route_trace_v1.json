@@ -1,0 +1,32 @@
+{
+  "$comment": "One JSON line per request in <dataset>/index.jsonl. Route arrays live in the referenced .npz (see `arrays`). No prompt text, no model output text.",
+  "schema": "route-trace/v1",
+  "required": {
+    "schema": "str == 'route-trace/v1'",
+    "model_id": "str",
+    "model_revision": "str (40-hex commit)",
+    "request_id": "str, unique in the dataset",
+    "category": "one of general_qa, coding, math, long_context, repeated_session",
+    "split": "one of train, val, test",
+    "session": "str | null (requests sharing a session must share a split)",
+    "num_experts": "int",
+    "top_k": "int",
+    "moe_layers": "list[int] (MoE layers in execution order)",
+    "prefill_chunk": "int",
+    "prompt_tokens": "int == len(prefill_positions)",
+    "decode_tokens": "int == len(decode_positions)",
+    "file": "str, .npz next to index.jsonl",
+    "sha256": "str, of the .npz",
+    "runtime": "dict: mode, mlx/mlx-vlm versions, git sha",
+    "timestamp_unix": "int"
+  },
+  "arrays": {
+    "prefill_positions": "int32 [P] == 0..P-1",
+    "prefill_experts": "int16 [P, n_moe, top_k], each row sorted ascending, unique, in [0, num_experts)",
+    "prefill_weights": "float32 [P, n_moe, top_k], normalized router weights aligned with experts (rows sum to 1 +- 1e-3)",
+    "decode_positions": "int32 [D] == P..P+D-1",
+    "decode_experts": "int16 [D, n_moe, top_k]",
+    "decode_weights": "float32 [D, n_moe, top_k]",
+    "decode_t_ns": "int64 [D] monotonic step-completion timestamps (perf_counter_ns)"
+  }
+}
