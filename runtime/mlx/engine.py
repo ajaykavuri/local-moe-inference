@@ -34,6 +34,7 @@ class Engine:
     stats: OffloadStats = field(default_factory=OffloadStats)
     phase: dict = field(default_factory=dict)
     load_s: float = 0.0
+    prev_wired_limit: int | None = None
 
 
 DEFAULT_MLX_CACHE_LIMIT = 512 * 2**20
@@ -50,12 +51,17 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
 
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}")
-    if mode != "resident" and mlx_cache_limit is not None:
+    if mlx_cache_limit is not None:
         mx.set_cache_limit(mlx_cache_limit)
+    # Pin MLX allocations in RAM. Without this, loading the 16.6 GB resident model on a 24 GB Mac made
+    # macOS page the fresh weight buffers out (+3.4 GB swap) and decode ran at 5.75 s/token while
+    # experts were faulted back in; with it: +0.4 GB one-time swap (other apps), 15 ms/token.
+    prev_wired = mx.set_wired_limit(int(mx.device_info()["max_recommended_working_set_size"]))
     t0 = time.perf_counter()
     model = load_model(spec.path, lazy=True)
     lm = model.language_model
     eng = Engine(spec=spec, lm=lm, mode=mode)
+    eng.prev_wired_limit = prev_wired
     if mode != "resident":
         if manifest is None:
             raise ValueError("offload modes need the expert manifest")
@@ -69,9 +75,41 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
             # Replacing the module drops the lazily-loaded stacked expert arrays unread.
             block.switch_mlp = OffloadedSwitchGLU(l, eng.residency, spec.num_experts, cfg["hidden_size"],
                                                   cfg["moe_intermediate_size"], quant, eng.phase)
-    mx.eval(lm.parameters())
+    _materialize_by_shard(lm, spec)
     eng.load_s = time.perf_counter() - t0
     return eng
+
+
+_EVICT_WINDOW = 1 << 30
+
+
+def _materialize_by_shard(lm, spec: FlintSpec) -> None:
+    """Evaluate parameters one checkpoint shard at a time, evicting each shard from the page cache
+    after its tensors are copied into MLX buffers. A plain mx.eval(lm.parameters()) leaves the whole
+    17 GB checkpoint in the file cache next to the 17 GB of MLX copies; on a 24 GB machine macOS
+    answered by swapping (H1.1 attempt 1 tripped the 1 GB swap-growth guard during load)."""
+    from mlx.utils import tree_flatten
+
+    from common.pagecache import evict_range
+
+    by_shard: dict[str, list] = {}
+    for name, arr in tree_flatten(lm.parameters()):
+        t = spec.tensors.get(name) or spec.tensors.get(f"language_model.{name}")
+        by_shard.setdefault(t.shard if t else "", []).append((t, arr))
+    for shard in sorted(k for k in by_shard if k):
+        items = sorted(by_shard.pop(shard), key=lambda ta: ta[0].start)
+        group, lo, hi = [], None, 0
+        for t, arr in items + [(None, None)]:
+            if t is None or (group and t.start + t.nbytes - lo > _EVICT_WINDOW):
+                mx.eval([a for a in group])  # ~1 GiB of tensors, contiguous in the file
+                evict_range(spec.path / shard, lo, hi - lo)
+                group, lo = [], None
+            if t is not None:
+                lo = t.start if lo is None else lo
+                hi = t.start + t.nbytes
+                group.append(arr)
+    if "" in by_shard:  # parameters not found in the checkpoint index (e.g. renamed by sanitize)
+        mx.eval([a for _, a in by_shard.pop("")])
 
 
 def close_engine(eng: Engine) -> None:
@@ -81,6 +119,9 @@ def close_engine(eng: Engine) -> None:
     eng.lm = None
     eng.residency = None
     mx.clear_cache()
+    if eng.prev_wired_limit is not None:
+        mx.set_wired_limit(eng.prev_wired_limit)
+        eng.prev_wired_limit = None
 
 
 @dataclass

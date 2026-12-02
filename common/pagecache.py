@@ -21,6 +21,27 @@ _MAP_FAILED = ctypes.c_void_p(-1).value
 WINDOW = 1 << 30
 
 
+def evict_range(path: str | Path, start: int, nbytes: int) -> None:
+    """Evict the cached pages covering [start, start+nbytes) of one file."""
+    page = os.sysconf("SC_PAGE_SIZE")
+    lo = (start // page) * page
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        hi = min(start + nbytes, os.fstat(fd).st_size)
+        for off in range(lo, hi, WINDOW):
+            n = min(WINDOW, hi - off)
+            p = _libc.mmap(None, n, PROT_READ, MAP_SHARED, fd, off)
+            if p in (None, _MAP_FAILED):
+                raise OSError(ctypes.get_errno(), f"mmap {path}@{off}")
+            try:
+                if _libc.msync(p, n, MS_INVALIDATE | MS_SYNC) != 0:
+                    raise OSError(ctypes.get_errno(), f"msync {path}@{off}")
+            finally:
+                _libc.munmap(p, n)
+    finally:
+        os.close(fd)
+
+
 def evict_file(path: str | Path) -> None:
     fd = os.open(path, os.O_RDONLY)
     try:

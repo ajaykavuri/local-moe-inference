@@ -6,3 +6,6 @@ __pycache__/
 /runs/
 /synthetic/out/
 .DS_Store
+
+# Route traces (~58 MB of npz); regenerate with traces.collect
+/traces/datasets/
