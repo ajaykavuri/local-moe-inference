@@ -65,7 +65,41 @@ def p(xs, q):
     return float(np.percentile(xs, q)) if xs else float("nan")
 
 
-def render(runs, expert_read, spec) -> str:
+def render_sweep(paths) -> list[str]:
+    """E0-max budget sweep (default wired limit, swap guard 256 MB): largest budget with zero swap growth."""
+    rows = []
+    for path in paths:
+        recs = [json.loads(l) for l in Path(path).read_text().splitlines() if l.strip()]
+        hdr = next((r for r in recs if r.get("type") == "header"), recs[0] if recs else {})
+        reqs = [r for r in recs if "mem" in r and "ttft_s" in r]
+        b = hdr.get("args", {}).get("budget_gb")
+        if b is None:
+            continue
+        ok = bool(reqs) and not any(r.get("INVALID_SWAP") for r in reqs)
+        rows.append((b, ok, reqs))
+    rows.sort(key=lambda t: t[0])
+    best = 0
+    for b, ok, _ in rows:
+        if not ok:
+            break
+        best = b
+    L = ["", "## E0-max budget sweep (default wired limit)", "",
+         "Expert budget filled by long_context-005 then math-000 (64 new tokens, warm cache); the watchdog aborts "
+         "a run when system swap grows > 256 MB.", "",
+         "| budget (GB) | result | peak footprint max (GiB) | swap Δ max (MB) | TPOT p50 (ms) |", "|---|---|---|---|---|"]
+    for b, ok, reqs in rows:
+        if reqs:
+            L.append(f"| {b:g} | {'zero swap growth' if ok else 'swap growth'} | "
+                     f"{max(r['mem']['peak_footprint'] for r in reqs)/GiB:.2f} | "
+                     f"{max(r['mem']['swap_delta'] for r in reqs)/2**20:+.0f} | {1e3*p([r['tpot_s'] for r in reqs], 50):.0f} |")
+        else:
+            L.append(f"| {b:g} | **aborted by swap guard (> 256 MB)** | – | – | – |")
+    L += ["", f"**Largest zero-swap expert budget on this 24 GB machine: {best:g} GB** (default wired limit). "
+          "Swap Δ is system-wide, so small values within the 64 MB INVALID_SWAP tolerance count as zero."]
+    return L
+
+
+def render(runs, expert_read, spec, sweep=()) -> str:
     L = [f"# Sprint 1 — Baseline: E0 / E1 / E0-max on {spec.model_id} @ {spec.revision[:7]}", ""]
     h0 = runs[0]["header"] if runs else {}
     hw = h0.get("hardware", {})
@@ -119,6 +153,9 @@ def render(runs, expert_read, spec) -> str:
                      f"{d['materialize']['p50_ms']:.2f} / {d['materialize']['p95_ms']:.2f} | "
                      f"{d['extents_9']['mean_ms']/d['coalesced_1']['mean_ms']:.2f}× |")
 
+    if sweep:
+        L += render_sweep(sweep)
+
     cats = weight_categories(spec)
     L += ["", "## Memory accounting (spec §5.1)", "",
           "**Checkpoint weight bytes by category** (exact, from the safetensors headers):", "",
@@ -159,6 +196,7 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("runs", nargs="+")
     ap.add_argument("--expert-read")
+    ap.add_argument("--sweep", nargs="*", default=[], help="e0max_sweep_*.jsonl files")
     ap.add_argument("--config", default="configs/flint.yaml")
     ap.add_argument("--out", default=str(REPO_ROOT / "reports/sprint1_baseline.md"))
     a = ap.parse_args()
@@ -171,7 +209,9 @@ def main() -> None:
         shutil.copy(r["path"], data / r["path"].name)
     if a.expert_read:
         shutil.copy(a.expert_read, data / Path(a.expert_read).name)
-    Path(a.out).write_text(render(runs, er, spec))
+    for sp in a.sweep:
+        shutil.copy(sp, data / Path(sp).name)
+    Path(a.out).write_text(render(runs, er, spec, a.sweep))
     print(f"wrote {a.out}")
 
 

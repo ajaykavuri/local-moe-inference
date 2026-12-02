@@ -1,0 +1,68 @@
+{
+ "run": {
+  "hardware": {
+   "model": "Mac16,8",
+   "chip": "Apple M4 Pro",
+   "memsize_bytes": 25769803776,
+   "macos": "27.0.1",
+   "wired_limit_mb": 0
+  },
+  "git": {
+   "sha": "d7112979e1568e3a763eb29ce5bb2112f450c52e",
+   "dirty": true,
+   "diff_sha256": ""
+  },
+  "versions": {
+   "mlx": "0.32.5",
+   "mlx-metal": "0.32.5",
+   "mlx-vlm": "0.8.2",
+   "numpy": "2.5.5",
+   "transformers": "5.25.0"
+  },
+  "python": "3.13.5",
+  "swap_used_bytes_at_start": 3026649088,
+  "memory_pressure_at_start": "normal"
+ },
+ "n": 400,
+ "expert_bytes": 1376256,
+ "cold": {
+  "extents_9": {
+   "p50_ms": 1.5931045,
+   "p95_ms": 2.07802535,
+   "mean_ms": 1.6744229050000001,
+   "GBps_at_mean": 0.8219285557372377
+  },
+  "coalesced_1": {
+   "p50_ms": 0.5402085,
+   "p95_ms": 0.6355535,
+   "mean_ms": 0.7319689675000001,
+   "GBps_at_mean": 1.8802108574363845
+  },
+  "materialize": {
+   "p50_ms": 0.0575,
+   "p95_ms": 0.1243648999999996,
+   "mean_ms": 0.0812284375,
+   "GBps_at_mean": 16.943031804594295
+  }
+ },
+ "warm": {
+  "extents_9": {
+   "p50_ms": 0.07593749999999999,
+   "p95_ms": 0.10314789999999997,
+   "mean_ms": 0.0828107525,
+   "GBps_at_mean": 16.619291075757342
+  },
+  "coalesced_1": {
+   "p50_ms": 0.065271,
+   "p95_ms": 0.072542,
+   "mean_ms": 0.065959265,
+   "GBps_at_mean": 20.86524160025131
+  },
+  "materialize": {
+   "p50_ms": 0.050417,
+   "p95_ms": 0.05592944999999999,
+   "mean_ms": 0.051196365,
+   "GBps_at_mean": 26.88190851049679
+  }
+ }
+}

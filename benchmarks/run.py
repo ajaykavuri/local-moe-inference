@@ -54,7 +54,8 @@ def main() -> None:
     ap.add_argument("--max-swap-growth-gb", type=float, default=1.0, help="watchdog: abort if system swap grows more")
     a = ap.parse_args()
     if a.max_footprint_gb is None:
-        a.max_footprint_gb = 21.0 if a.mode == "resident" else 8.0
+        # offload-fill holds up to budget_gb of experts on top of the ~2 GiB E1 working set.
+        a.max_footprint_gb = {"resident": 21.0, "offload-fill": (a.budget_gb or 0) + 4.0}.get(a.mode, 8.0)
     guard = {"max_footprint": int(a.max_footprint_gb * 2**30), "max_swap_growth": int(a.max_swap_growth_gb * 2**30)}
 
     cfg = load_model_config(a.config)

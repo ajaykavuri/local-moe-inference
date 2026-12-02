@@ -32,6 +32,6 @@ if [ "$best" -gt 0 ]; then
 fi
 echo "swap after: $(sysctl -n vm.swapusage)" | log
 uv run python -m benchmarks.report_baseline "$OUT"/e0_*.jsonl "$OUT"/e1_*.jsonl "$OUT"/e0max_cold.jsonl "$OUT"/e0max_warm.jsonl \
-  --expert-read "$OUT/expert_read.json" 2>&1 | log
+  --expert-read "$OUT/expert_read.json" --sweep "$OUT"/e0max_sweep_*.jsonl 2>&1 | log
 uv run python -m traces.analyze 2>&1 | tail -5 | log
 echo "H1.2 done."
