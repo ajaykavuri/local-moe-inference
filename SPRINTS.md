@@ -125,6 +125,8 @@ The upstream mlx-lm cross-check for Flint is therefore required, not optional.
 4. Adaptive memory manager: polls memory pressure and available memory, uses category reserves (§5.5), resizes the cache safely (never evicting pinned experts), and logs every budget decision.
 5. Memory-pressure workload: a scripted background allocator that ramps external memory use up and down during generation.
 6. Nemotron 3 Nano adapter, with all values from the checkpoint config: 23 MoE / 23 Mamba-2 / 6 attention layers, 128 experts, top-k, shared-expert structure, and Mamba recurrent/conv state as its own memory category.
+7. **32k-token long-context case.** A long-context workload with a ~32k-token prompt (a synthetic document built like the suite's `long_context` requests, with a retrieval question whose answer sits at a known depth) followed by decode, plus a two-turn session that continues from it. Flint's KV grows ~28 KiB/token (14 full-attention layers × 4 KV heads × 128 dims × K+V in BF16; the 35 sliding-window layers are capped at 513 tokens, ~37 MB), so ~0.95 GB at 32k: the point where KV starts competing with the expert cache.
+8. **Layer-major prefill.** Run every prefill chunk through layer *l* before any chunk enters layer *l+1*, keeping the prompt's hidden states (4 KB/token, ~128 MB at 32k) between layers. Each layer's experts are then read once per prompt instead of once per 512-token chunk (a chunk touches ~194 of 256 experts per layer; a long prompt ~224), so prefill reads drop from ~76% of the routed weights per chunk to ≤ 16.6 GB per prompt. While layer *l* computes, layer *l+1*'s packed file is read sequentially into the staging ring. Each (layer, chunk) step runs the same ops on the same inputs as chunk-major prefill, so outputs must stay bit-identical.
 
 ### Postconditions
 - [ ] **S3.1** With double buffering on, `pytest -m synthetic`, `pytest -m golden`, and `pytest tests/io` pass. A buffer-lifecycle test on `flint-tiny` asserts that no buffer moves from in-use to reading while a kernel references it (checked by instrumented state-transition logs over ≥ 10k randomized layer steps).
@@ -134,6 +136,8 @@ The upstream mlx-lm cross-check for Flint is therefore required, not optional.
 - [ ] **S3.5** `reports/sprint3_adaptive.md` (E15) runs the memory-pressure workload with the fixed best budget and with the adaptive budget. The adaptive run shows **swap growth ≤ 64 MB** and no `INVALID_SWAP` rows, and its budget-decision log is committed. Fixed vs. adaptive TPOT and stall time are reported, and correctness tests pass during the resizes.
 - [ ] **S3.6** For Nemotron, `python -m adapters.nemotron3_nano.inspect` derives the layer map from the checkpoint, and a test asserts the counts. `nemotron-tiny` passes `pytest -m synthetic` (including Mamba-state carry across prefill chunks), and Nemotron layer slices pass `pytest -m layer_slice`. Golden files are generated (layer-streaming reference, plus an end-to-end upstream mlx-lm cross-check if the checkpoint fits in 24 GB with zero swap; the report says whether it did), and `pytest -m golden` passes on ≥ 20 prompts. The memory report lists Mamba state separately from KV.
 - [ ] **S3.7** `reports/sprint3_cross_arch.md` re-runs the trace analysis (S1.8), the cache comparison (S2.3 subset), and the prefetch comparison (S2.7 subset) on Nemotron, and states which components transferred and which are model-specific.
+- [ ] **S3.10** Layer-major prefill: `pytest -m synthetic` and `pytest -m golden` pass with it enabled (bit-identical router selections and greedy tokens), and `reports/sprint3_long_context.md` compares it with chunk-major prefill on the benchmark set's long prompt and the 32k case: TTFT, prefill SSD bytes, peak staging memory, and the fraction of read time hidden behind compute.
+- [ ] **S3.9** `reports/sprint3_long_context.md` runs the 32k case with the Sprint 2 best cache configuration, under BF16 KV and the best accepted S3.4 KV config, with and without the adaptive budget (E15). It reports TTFT, TPOT p50/p95, SSD bytes read in prefill and in decode, peak footprint split into KV / resident experts / non-expert weights / runtime (measured, §5.1), swap growth (must be ≤ 64 MB; no `INVALID_SWAP`), the retrieval answer, and greedy agreement over the first 128 generated tokens against a layer-streaming (E0-ref) reference of the same prompt.
 - [ ] **S3.8** `reports/final_summary.md` contains the E0–E15 results table for Flint (and the applicable subset for Nemotron). Each row links to its config and raw data, and the summary answers the §18 research question directly, including negative results.
 
 ---
@@ -148,7 +152,7 @@ Claude notifies the user before each one.
 | 1 | H1.2 | Trace collection (≥ 100 requests) plus E1/E0-max baseline benchmarks |
 | 2 | H2.1 | Golden regression with cache + prefetch, plus E2–E5 engine benchmarks |
 | 2 | H2.2 | E6–E9 prefetch benchmarks |
-| 3 | H3.1 | Golden regression with double buffering, plus E10–E14 benchmarks (KV runs included) |
+| 3 | H3.1 | Golden regression with double buffering, plus E10–E14 benchmarks (KV runs included), plus the 32k long-context case (S3.9) |
 | 3 | H3.2 | E15 memory-pressure runs |
 | 3 | H3.3 | Nemotron golden generation, traces, and cross-arch benchmarks |
 
