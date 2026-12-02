@@ -85,7 +85,8 @@ class CacheRuntime:
     """Owns the slot pool, the SlotCache, the I/O pool, the predictor and per-request state."""
 
     def __init__(self, spec, store, cfg: CacheConfig, phase_ref: dict, *, predictor=None, prefetch_m: int = 8,
-                 io_workers: int = 16, record_events: bool = False):
+                 io_workers: int = 16, record_events: bool = False, overlap: bool = True,
+                 min_score: float = 0.0):
         from storage.io.aio import IOPool
 
         if prefetch_m > 0 and predictor is not None and cfg.prefetch_slots < prefetch_m:
@@ -108,6 +109,8 @@ class CacheRuntime:
         self.read_log: list = [] if record_events else None
         self._reset_routes()
         self.compact_threshold = 4 * self.E   # see module docstring
+        self.overlap = overlap
+        self.min_score = min_score
 
     # ------------------------------------------------------------------ request lifecycle
     def _reset_routes(self):
@@ -160,8 +163,12 @@ class CacheRuntime:
                 self._finish_prefetch(k, fut, fut.exception() is None if not fut.cancelled() else False)
 
     def _issue_prefetch(self, target_pos: int, scores: np.ndarray):
+        """Top-M candidates with predicted membership >= min_score (confidence cutoff, spec §9.4.10:
+        low-confidence speculation costs SSD bandwidth that demand reads need)."""
         layer = self.moe[target_pos]
         for e in self.predictor.top(scores, self.M):
+            if scores[e] < self.min_score:
+                break                    # candidates come sorted by score
             e = int(e)
             slot = self.cache.prefetch_reserve(layer, e)
             if slot is None:
@@ -215,9 +222,12 @@ class CacheRuntime:
         plan = self.cache.access(layer, uniq, phase)
         st.calls += 1
         st.experts_requested += len(uniq)
-        ph = st.per_phase.setdefault(phase, {"calls": 0, "experts": 0, "reads": 0})
+        ph = st.per_phase.setdefault(phase, {"calls": 0, "experts": 0, "reads": 0, "sync_ns": 0, "io_wait_ns": 0,
+                                             "prefetch_wait_ns": 0})
         ph["calls"] += 1
         ph["experts"] += len(uniq)
+        t_sync_end = time.perf_counter_ns()
+        ph["sync_ns"] += t_sync_end - t0
 
         # experts whose prefetch is still in flight: wait (never read twice); demand-read on failure
         reads = list(plan.reads)
@@ -239,10 +249,12 @@ class CacheRuntime:
                     self.cache.prefetch_failed_demanded(layer, e)
                     reads.append((e, slot_of[e]))
             st.prefetch_wait_ns += time.perf_counter_ns() - tw
+            ph["prefetch_wait_ns"] += time.perf_counter_ns() - tw
         if reads:
             tr = time.perf_counter_ns()
             res = self.io.read_now([(layer, e, s) for e, s in reads], "demand")
             st.io_wait_ns += time.perf_counter_ns() - tr
+            ph["io_wait_ns"] += time.perf_counter_ns() - tr
             st.demand_reads += len(res)
             ph["reads"] += len(res)
             for r in res:
@@ -251,7 +263,15 @@ class CacheRuntime:
                 self.read_log.extend(res)
         if self.pending:
             self._cancel_stale(layer, set(int(e) for e in uniq))
+        if self.events is not None:   # per-call timeline record (S2.7 I/O timeline)
+            self.events.append((t0, -1, "call", layer * self.E, phase, t_sync_end, time.perf_counter_ns(),
+                                len(uniq), len(reads), len(plan.waits)))
+        out = self._compute(mod, x, ids, plan, args, kwargs)
         if self.M and phase == "decode":
+            if self.overlap:
+                # launch this layer's expert kernels now, then predict + submit next-layer reads on the
+                # host while the GPU computes (the slots this call reads stay pinned until the next sync)
+                mx.async_eval(out)
             self._predict_next(self.pos[layer], ids.reshape(-1).astype(np.int64))
         elif phase == "prefill":
             # temporal context for the first decode token: the prompt's last (two) routed rows
@@ -259,7 +279,7 @@ class CacheRuntime:
             pos = self.pos[layer]
             self.prev[pos] = flat[-1].astype(np.int64)
             self.prev2[pos] = flat[-2].astype(np.int64) if len(flat) >= 2 else None
-        return self._compute(mod, x, ids, plan, args, kwargs)
+        return out
 
     def _compute(self, mod, x, ids, plan, args, kwargs):
         lut = np.zeros(self.E, dtype=ids.dtype)

@@ -1,0 +1,810 @@
+{
+ "rule": "lowest cutoff with val precision@8 >= 0.6",
+ "tiers": {
+  "unigram": {
+   "min_score": 0.6,
+   "val": {
+    "cutoff": 0.6,
+    "issued_per_layer": 0.0,
+    "precision": NaN,
+    "recall": 0.0
+   },
+   "curve": [
+    {
+     "cutoff": 0.0,
+     "issued_per_layer": 8.0,
+     "precision": 0.09451646004355839,
+     "recall": 0.1260219467247445
+    },
+    {
+     "cutoff": 0.025,
+     "issued_per_layer": 0.574468085106383,
+     "precision": 0.21490230387868184,
+     "recall": 0.02057575249902273
+    },
+    {
+     "cutoff": 0.05,
+     "issued_per_layer": 0.02127659574468085,
+     "precision": 0.33188976377952756,
+     "recall": 0.0011769140559557715
+    },
+    {
+     "cutoff": 0.075,
+     "issued_per_layer": 0.0,
+     "precision": NaN,
+     "recall": 0.0
+    },
+    {
+     "cutoff": 0.1,
+     "issued_per_layer": 0.0,
+     "precision": NaN,
+     "recall": 0.0
+    },
+    {
+     "cutoff": 0.125,
+     "issued_per_layer": 0.0,
+     "precision": NaN,
+     "recall": 0.0
+    },
+    {
+     "cutoff": 0.15,
+     "issued_per_layer": 0.0,
+     "precision": NaN,
+     "recall": 0.0
+    },
+    {
+     "cutoff": 0.175,
+     "issued_per_layer": 0.0,
+     "precision": NaN,
+     "recall": 0.0
+    },
+    {
+     "cutoff": 0.2,
+     "issued_per_layer": 0.0,
+     "precision": NaN,
+     "recall": 0.0
+    },
+    {
+     "cutoff": 0.225,
+     "issued_per_layer": 0.0,
+     "precision": NaN,
+     "recall": 0.0
+    },
+    {
+     "cutoff": 0.25,
+     "issued_per_layer": 0.0,
+     "precision": NaN,
+     "recall": 0.0
+    },
+    {
+     "cutoff": 0.275,
+     "issued_per_layer": 0.0,
+     "precision": NaN,
+     "recall": 0.0
+    },
+    {
+     "cutoff": 0.3,
+     "issued_per_layer": 0.0,
+     "precision": NaN,
+     "recall": 0.0
+    },
+    {
+     "cutoff": 0.325,
+     "issued_per_layer": 0.0,
+     "precision": NaN,
+     "recall": 0.0
+    },
+    {
+     "cutoff": 0.35,
+     "issued_per_layer": 0.0,
+     "precision": NaN,
+     "recall": 0.0
+    },
+    {
+     "cutoff": 0.375,
+     "issued_per_layer": 0.0,
+     "precision": NaN,
+     "recall": 0.0
+    },
+    {
+     "cutoff": 0.4,
+     "issued_per_layer": 0.0,
+     "precision": NaN,
+     "recall": 0.0
+    },
+    {
+     "cutoff": 0.425,
+     "issued_per_layer": 0.0,
+     "precision": NaN,
+     "recall": 0.0
+    },
+    {
+     "cutoff": 0.45,
+     "issued_per_layer": 0.0,
+     "precision": NaN,
+     "recall": 0.0
+    },
+    {
+     "cutoff": 0.475,
+     "issued_per_layer": 0.0,
+     "precision": NaN,
+     "recall": 0.0
+    },
+    {
+     "cutoff": 0.5,
+     "issued_per_layer": 0.0,
+     "precision": NaN,
+     "recall": 0.0
+    },
+    {
+     "cutoff": 0.525,
+     "issued_per_layer": 0.0,
+     "precision": NaN,
+     "recall": 0.0
+    },
+    {
+     "cutoff": 0.55,
+     "issued_per_layer": 0.0,
+     "precision": NaN,
+     "recall": 0.0
+    },
+    {
+     "cutoff": 0.575,
+     "issued_per_layer": 0.0,
+     "precision": NaN,
+     "recall": 0.0
+    },
+    {
+     "cutoff": 0.6,
+     "issued_per_layer": 0.0,
+     "precision": NaN,
+     "recall": 0.0
+    }
+   ]
+  },
+  "spatial": {
+   "min_score": 0.175,
+   "val": {
+    "cutoff": 0.175,
+    "issued_per_layer": 2.4753895124811525,
+    "precision": 0.6005373724248084,
+    "recall": 0.24776065225889318
+   },
+   "curve": [
+    {
+     "cutoff": 0.0,
+     "issued_per_layer": 8.0,
+     "precision": 0.3330541129167365,
+     "recall": 0.44407215055564864
+    },
+    {
+     "cutoff": 0.025,
+     "issued_per_layer": 7.829787234042553,
+     "precision": 0.3389967048955837,
+     "recall": 0.4423786787289887
+    },
+    {
+     "cutoff": 0.05,
+     "issued_per_layer": 7.829787234042553,
+     "precision": 0.3389967048955837,
+     "recall": 0.4423786787289887
+    },
+    {
+     "cutoff": 0.075,
+     "issued_per_layer": 7.5361450829284635,
+     "precision": 0.34847304274368796,
+     "recall": 0.43769056793432737
+    },
+    {
+     "cutoff": 0.1,
+     "issued_per_layer": 6.215010889596248,
+     "precision": 0.3922309919293535,
+     "recall": 0.4062866476796783
+    },
+    {
+     "cutoff": 0.125,
+     "issued_per_layer": 4.568906014407774,
+     "precision": 0.46193687252033233,
+     "recall": 0.35175769252247724
+    },
+    {
+     "cutoff": 0.15,
+     "issued_per_layer": 3.324451331881387,
+     "precision": 0.5343951339597302,
+     "recall": 0.29609510247389287
+    },
+    {
+     "cutoff": 0.175,
+     "issued_per_layer": 2.4753895124811525,
+     "precision": 0.6005373724248084,
+     "recall": 0.24776065225889318
+    },
+    {
+     "cutoff": 0.2,
+     "issued_per_layer": 1.8808426872172894,
+     "precision": 0.6581780123366068,
+     "recall": 0.20632155023175294
+    },
+    {
+     "cutoff": 0.225,
+     "issued_per_layer": 1.4528145417992964,
+     "precision": 0.7091508732277426,
+     "recall": 0.17171078349248897
+    },
+    {
+     "cutoff": 0.25,
+     "issued_per_layer": 1.1382978723404256,
+     "precision": 0.7511075134299802,
+     "recall": 0.14249734740604234
+    },
+    {
+     "cutoff": 0.275,
+     "issued_per_layer": 0.9004439604623891,
+     "precision": 0.7865016977533839,
+     "recall": 0.11803345060590831
+    },
+    {
+     "cutoff": 0.3,
+     "issued_per_layer": 0.7146674484838331,
+     "precision": 0.8160155654793301,
+     "recall": 0.0971966270173675
+    },
+    {
+     "cutoff": 0.325,
+     "issued_per_layer": 0.5688725079577819,
+     "precision": 0.8405289197785369,
+     "recall": 0.07969229910091026
+    },
+    {
+     "cutoff": 0.35,
+     "issued_per_layer": 0.45527726587368067,
+     "precision": 0.8610513146032271,
+     "recall": 0.06533618138158262
+    },
+    {
+     "cutoff": 0.375,
+     "issued_per_layer": 0.3627324509968169,
+     "precision": 0.8761979539523821,
+     "recall": 0.052970905232590605
+    },
+    {
+     "cutoff": 0.4,
+     "issued_per_layer": 0.2877952755905512,
+     "precision": 0.891346741566493,
+     "recall": 0.042754230189311446
+    },
+    {
+     "cutoff": 0.425,
+     "issued_per_layer": 0.22789411961802647,
+     "precision": 0.9055355436300816,
+     "recall": 0.03439437091640141
+    },
+    {
+     "cutoff": 0.45,
+     "issued_per_layer": 0.1786898978053275,
+     "precision": 0.9165572848303019,
+     "recall": 0.027296587926509186
+    },
+    {
+     "cutoff": 0.475,
+     "issued_per_layer": 0.13859105377785225,
+     "precision": 0.9273496524629797,
+     "recall": 0.021420394259228235
+    },
+    {
+     "cutoff": 0.5,
+     "issued_per_layer": 0.10825933992293517,
+     "precision": 0.9331476323119777,
+     "recall": 0.01683699112079075
+    },
+    {
+     "cutoff": 0.525,
+     "issued_per_layer": 0.08478807170380298,
+     "precision": 0.9385496937364157,
+     "recall": 0.013262969788350924
+    },
+    {
+     "cutoff": 0.55,
+     "issued_per_layer": 0.06382141062154464,
+     "precision": 0.9411996324977031,
+     "recall": 0.010011448037080472
+    },
+    {
+     "cutoff": 0.575,
+     "issued_per_layer": 0.04848383313787904,
+     "precision": 0.9455770559778853,
+     "recall": 0.007640866700173117
+    },
+    {
+     "cutoff": 0.6,
+     "issued_per_layer": 0.03639638130340091,
+     "precision": 0.9495972382048331,
+     "recall": 0.005760317194393254
+    }
+   ]
+  },
+  "temporal": {
+   "min_score": 0.3,
+   "val": {
+    "cutoff": 0.3,
+    "issued_per_layer": 0.16522030490869494,
+    "precision": 0.6063678766984385,
+    "recall": 0.016697380912492323
+   },
+   "curve": [
+    {
+     "cutoff": 0.0,
+     "issued_per_layer": 8.0,
+     "precision": 0.21507371418998159,
+     "recall": 0.2867649522533088
+    },
+    {
+     "cutoff": 0.025,
+     "issued_per_layer": 8.0,
+     "precision": 0.21507371418998159,
+     "recall": 0.2867649522533088
+    },
+    {
+     "cutoff": 0.05,
+     "issued_per_layer": 7.99979896130005,
+     "precision": 0.21507388357891385,
+     "recall": 0.28675797174289386
+    },
+    {
+     "cutoff": 0.075,
+     "issued_per_layer": 7.139437091640141,
+     "precision": 0.22968628638071303,
+     "recall": 0.27330513207125706
+    },
+    {
+     "cutoff": 0.1,
+     "issued_per_layer": 4.683070866141732,
+     "precision": 0.27779954030390025,
+     "recall": 0.21682582230412686
+    },
+    {
+     "cutoff": 0.125,
+     "issued_per_layer": 2.748123638800469,
+     "precision": 0.3387650843872211,
+     "recall": 0.155161389400793
+    },
+    {
+     "cutoff": 0.15,
+     "issued_per_layer": 1.64571955101357,
+     "precision": 0.39883236794152677,
+     "recall": 0.1093943709164014
+    },
+    {
+     "cutoff": 0.175,
+     "issued_per_layer": 1.0292595074551851,
+     "precision": 0.45149870191172997,
+     "recall": 0.07745155525772045
+    },
+    {
+     "cutoff": 0.2,
+     "issued_per_layer": 0.6676578991455855,
+     "precision": 0.49240323693620225,
+     "recall": 0.05479281845088513
+    },
+    {
+     "cutoff": 0.225,
+     "issued_per_layer": 0.4496062992125984,
+     "precision": 0.5288407795208108,
+     "recall": 0.03962835762550958
+    },
+    {
+     "cutoff": 0.25,
+     "issued_per_layer": 0.3127324509968169,
+     "precision": 0.5606417742540312,
+     "recall": 0.029221812698944548
+    },
+    {
+     "cutoff": 0.275,
+     "issued_per_layer": 0.22444295526888927,
+     "precision": 0.5858401134582369,
+     "recall": 0.02191461439660468
+    },
+    {
+     "cutoff": 0.3,
+     "issued_per_layer": 0.16522030490869494,
+     "precision": 0.6063678766984385,
+     "recall": 0.016697380912492323
+    },
+    {
+     "cutoff": 0.325,
+     "issued_per_layer": 0.12234042553191489,
+     "precision": 0.630469017459774,
+     "recall": 0.012855307980119506
+    },
+    {
+     "cutoff": 0.35,
+     "issued_per_layer": 0.09023286982744179,
+     "precision": 0.6535462309691794,
+     "recall": 0.009828558664209527
+    },
+    {
+     "cutoff": 0.375,
+     "issued_per_layer": 0.06439939688390015,
+     "precision": 0.6758584807492196,
+     "recall": 0.007254146423186464
+    },
+    {
+     "cutoff": 0.4,
+     "issued_per_layer": 0.04659071871335232,
+     "precision": 0.7067601582164689,
+     "recall": 0.005488077288211314
+    },
+    {
+     "cutoff": 0.425,
+     "issued_per_layer": 0.03447813704138047,
+     "precision": 0.7235179786200194,
+     "recall": 0.004157592003127268
+    },
+    {
+     "cutoff": 0.45,
+     "issued_per_layer": 0.025121460881219634,
+     "precision": 0.7375791930643548,
+     "recall": 0.003088177807561289
+    },
+    {
+     "cutoff": 0.475,
+     "issued_per_layer": 0.018018093482995476,
+     "precision": 0.7731287773128778,
+     "recall": 0.002321717764002904
+    },
+    {
+     "cutoff": 0.5,
+     "issued_per_layer": 0.01200368570949908,
+     "precision": 0.7997208653175157,
+     "recall": 0.0015999329871000168
+    },
+    {
+     "cutoff": 0.525,
+     "issued_per_layer": 0.007363042385659239,
+     "precision": 0.8156996587030717,
+     "recall": 0.0010010051934997487
+    },
+    {
+     "cutoff": 0.55,
+     "issued_per_layer": 0.00381135868654716,
+     "precision": 0.8395604395604396,
+     "recall": 0.0005333109957000056
+    },
+    {
+     "cutoff": 0.575,
+     "issued_per_layer": 0.0019936337745015916,
+     "precision": 0.8739495798319328,
+     "recall": 0.00029038923326073603
+    },
+    {
+     "cutoff": 0.6,
+     "issued_per_layer": 0.000929803987267549,
+     "precision": 0.918918918918919,
+     "recall": 0.0001424024124643994
+    }
+   ]
+  },
+  "combined": {
+   "min_score": 0.175,
+   "val": {
+    "cutoff": 0.175,
+    "issued_per_layer": 2.05196012732451,
+    "precision": 0.6365573576417664,
+    "recall": 0.21769838610599207
+   },
+   "curve": [
+    {
+     "cutoff": 0.0,
+     "issued_per_layer": 8.0,
+     "precision": 0.3362424610487519,
+     "recall": 0.4483232813983358
+    },
+    {
+     "cutoff": 0.025,
+     "issued_per_layer": 7.896339420338415,
+     "precision": 0.33937082632748644,
+     "recall": 0.44663120567375886
+    },
+    {
+     "cutoff": 0.05,
+     "issued_per_layer": 7.835491707153627,
+     "precision": 0.34027438499638124,
+     "recall": 0.4443695202993243
+    },
+    {
+     "cutoff": 0.075,
+     "issued_per_layer": 7.355352655386162,
+     "precision": 0.3553324177013081,
+     "recall": 0.4355992070140169
+    },
+    {
+     "cutoff": 0.1,
+     "issued_per_layer": 5.681387167029653,
+     "precision": 0.413360088699642,
+     "recall": 0.39140978388339753
+    },
+    {
+     "cutoff": 0.125,
+     "issued_per_layer": 3.973873345619032,
+     "precision": 0.49283201342324323,
+     "recall": 0.32640866700173116
+    },
+    {
+     "cutoff": 0.15,
+     "issued_per_layer": 2.8188222482827943,
+     "precision": 0.5689561411068286,
+     "recall": 0.26729770480817555
+    },
+    {
+     "cutoff": 0.175,
+     "issued_per_layer": 2.05196012732451,
+     "precision": 0.6365573576417664,
+     "recall": 0.21769838610599207
+    },
+    {
+     "cutoff": 0.2,
+     "issued_per_layer": 1.5237141899815714,
+     "precision": 0.6946086057800672,
+     "recall": 0.17639749818506728
+    },
+    {
+     "cutoff": 0.225,
+     "issued_per_layer": 1.1520271402244933,
+     "precision": 0.7432468788400992,
+     "recall": 0.14270676271848998
+    },
+    {
+     "cutoff": 0.25,
+     "issued_per_layer": 0.8745434746188642,
+     "precision": 0.7843835905098513,
+     "recall": 0.11432959177975094
+    },
+    {
+     "cutoff": 0.275,
+     "issued_per_layer": 0.6691238063327191,
+     "precision": 0.8167626439659489,
+     "recall": 0.0910858882001452
+    },
+    {
+     "cutoff": 0.3,
+     "issued_per_layer": 0.5171971854582007,
+     "precision": 0.8422493238099865,
+     "recall": 0.07260149662143296
+    },
+    {
+     "cutoff": 0.325,
+     "issued_per_layer": 0.3986764952253309,
+     "precision": 0.8611799806698324,
+     "recall": 0.05722203607527782
+    },
+    {
+     "cutoff": 0.35,
+     "issued_per_layer": 0.303384151449154,
+     "precision": 0.8794522060853719,
+     "recall": 0.04446864354721617
+    },
+    {
+     "cutoff": 0.375,
+     "issued_per_layer": 0.22786898978053274,
+     "precision": 0.8957835532845642,
+     "recall": 0.034020215558161614
+    },
+    {
+     "cutoff": 0.4,
+     "issued_per_layer": 0.16831965153292008,
+     "precision": 0.9086294416243654,
+     "recall": 0.025490031831127493
+    },
+    {
+     "cutoff": 0.425,
+     "issued_per_layer": 0.12483665605629084,
+     "precision": 0.9199490035563309,
+     "recall": 0.019140559557714862
+    },
+    {
+     "cutoff": 0.45,
+     "issued_per_layer": 0.09172390685206902,
+     "precision": 0.9278538812785389,
+     "recall": 0.014184397163120567
+    },
+    {
+     "cutoff": 0.475,
+     "issued_per_layer": 0.06685374434578656,
+     "precision": 0.9345946623230171,
+     "recall": 0.010413525436979952
+    },
+    {
+     "cutoff": 0.5,
+     "issued_per_layer": 0.04859272910035182,
+     "precision": 0.9386312704706086,
+     "recall": 0.007601775841849556
+    },
+    {
+     "cutoff": 0.525,
+     "issued_per_layer": 0.03462053945384486,
+     "precision": 0.9416888458746673,
+     "recall": 0.005433629306974926
+    },
+    {
+     "cutoff": 0.55,
+     "issued_per_layer": 0.02502931814374267,
+     "precision": 0.9434404283801874,
+     "recall": 0.003935611771932764
+    },
+    {
+     "cutoff": 0.575,
+     "issued_per_layer": 0.01885575473278606,
+     "precision": 0.9449133718347401,
+     "recall": 0.002969509130507623
+    },
+    {
+     "cutoff": 0.6,
+     "issued_per_layer": 0.01399731948400067,
+     "precision": 0.9545182525433872,
+     "recall": 0.002226782822359971
+    }
+   ]
+  },
+  "trigram": {
+   "min_score": 0.175,
+   "val": {
+    "cutoff": 0.175,
+    "issued_per_layer": 4.251650192662088,
+    "precision": 0.6565798858070541,
+    "recall": 0.4652579996649355
+   },
+   "curve": [
+    {
+     "cutoff": 0.0,
+     "issued_per_layer": 8.0,
+     "precision": 0.4505476210420506,
+     "recall": 0.6007301613894008
+    },
+    {
+     "cutoff": 0.025,
+     "issued_per_layer": 7.965865304071034,
+     "precision": 0.4521775249351974,
+     "recall": 0.6003308761936673
+    },
+    {
+     "cutoff": 0.05,
+     "issued_per_layer": 7.870497570782375,
+     "precision": 0.45563868962728027,
+     "recall": 0.597683866644329
+    },
+    {
+     "cutoff": 0.075,
+     "issued_per_layer": 7.801733958787066,
+     "precision": 0.45770589807928314,
+     "recall": 0.5951499413637125
+    },
+    {
+     "cutoff": 0.1,
+     "issued_per_layer": 7.215605629083599,
+     "precision": 0.48366436459759066,
+     "recall": 0.5816552186295862
+    },
+    {
+     "cutoff": 0.125,
+     "issued_per_layer": 6.191455855252136,
+     "precision": 0.5336906875054117,
+     "recall": 0.5507203886748199
+    },
+    {
+     "cutoff": 0.15,
+     "issued_per_layer": 5.132450996816887,
+     "precision": 0.5955538654375955,
+     "recall": 0.5094418383872229
+    },
+    {
+     "cutoff": 0.175,
+     "issued_per_layer": 4.251650192662088,
+     "precision": 0.6565798858070541,
+     "recall": 0.4652579996649355
+    },
+    {
+     "cutoff": 0.2,
+     "issued_per_layer": 3.5628581001842856,
+     "precision": 0.71186879017431,
+     "recall": 0.4227145808901547
+    },
+    {
+     "cutoff": 0.225,
+     "issued_per_layer": 3.0221896465069524,
+     "precision": 0.7596434481095599,
+     "recall": 0.38263109398559225
+    },
+    {
+     "cutoff": 0.25,
+     "issued_per_layer": 2.5925866979393533,
+     "precision": 0.8002636484945219,
+     "recall": 0.3457921483218853
+    },
+    {
+     "cutoff": 0.275,
+     "issued_per_layer": 2.242511308426872,
+     "precision": 0.8340299800904707,
+     "recall": 0.3117202769866533
+    },
+    {
+     "cutoff": 0.3,
+     "issued_per_layer": 1.9516669458870832,
+     "precision": 0.8613931928408944,
+     "recall": 0.2801921036466186
+    },
+    {
+     "cutoff": 0.325,
+     "issued_per_layer": 1.7036689562740828,
+     "precision": 0.8848680328836094,
+     "recall": 0.2512536996705199
+    },
+    {
+     "cutoff": 0.35,
+     "issued_per_layer": 1.4888088457027977,
+     "precision": 0.9035750053450662,
+     "recall": 0.2242084101189479
+    },
+    {
+     "cutoff": 0.375,
+     "issued_per_layer": 1.2997151951750712,
+     "precision": 0.9199149265274555,
+     "recall": 0.19927123471268218
+    },
+    {
+     "cutoff": 0.4,
+     "issued_per_layer": 1.13132015412967,
+     "precision": 0.9335539809117632,
+     "recall": 0.1760247389289105
+    },
+    {
+     "cutoff": 0.425,
+     "issued_per_layer": 0.9817138549170715,
+     "precision": 0.9448108739984812,
+     "recall": 0.15458898754676942
+    },
+    {
+     "cutoff": 0.45,
+     "issued_per_layer": 0.8476461718880884,
+     "precision": 0.9547691517115977,
+     "recall": 0.1348844027475289
+    },
+    {
+     "cutoff": 0.475,
+     "issued_per_layer": 0.7257832132685542,
+     "precision": 0.9630903467060616,
+     "recall": 0.11649913441670855
+    },
+    {
+     "cutoff": 0.5,
+     "issued_per_layer": 0.6153543307086614,
+     "precision": 0.9691400879378174,
+     "recall": 0.09939409169598482
+    },
+    {
+     "cutoff": 0.525,
+     "issued_per_layer": 0.5172139386831965,
+     "precision": 0.9745728399060652,
+     "recall": 0.08401044284358072
+    },
+    {
+     "cutoff": 0.55,
+     "issued_per_layer": 0.42830457363042385,
+     "precision": 0.9791320334043926,
+     "recall": 0.06989445468252639
+    },
+    {
+     "cutoff": 0.575,
+     "issued_per_layer": 0.3490031831127492,
+     "precision": 0.9825268817204301,
+     "recall": 0.057150834869045625
+    },
+    {
+     "cutoff": 0.6,
+     "issued_per_layer": 0.2778103534930474,
+     "precision": 0.9857078245137947,
+     "recall": 0.045639973194840006
+    }
+   ]
+  }
+ }
+}

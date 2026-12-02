@@ -81,3 +81,57 @@ def test_e1_matches_golden(e1, meta, rid):
     errs = compare(g, result_to_arrays(out))
     assert not errs, errs
     assert w.summary().peak_footprint <= MAX_FOOTPRINT
+
+
+# ----------------------------------------------------------------------------- Sprint 2 (cached engine)
+# S2.2: persistent cache at >= 2 byte budgets, shared and phase-separated; S2.8: packed store;
+# S2.6: prefetch enabled. Each config runs all golden prompts with one engine whose cache persists
+# across them (the realistic case: later prompts start with a warm, partly polluted cache).
+CACHED = {
+    "2gb-shared-lru-extents": dict(budget_gb=2.0, policy="lru", phase_mode="shared", packed=False, prefetch=None),
+    "6gb-separate-tinylfu-packed": dict(budget_gb=6.0, policy="tinylfu", phase_mode="separate", packed=True, prefetch=None),
+    "4gb-separate-lru-prefetch-packed": dict(budget_gb=4.0, policy="lru", phase_mode="separate", packed=True,
+                                             prefetch="combined"),
+}
+
+
+@pytest.fixture(scope="module", params=sorted(CACHED))
+def cached_engine(request, real_spec, real_manifest):
+    from benchmarks.run import trained_predictor
+    from cache.manager import CacheConfig
+    from runtime.mlx.engine import build_engine, close_engine
+    from storage.packer.pack import PackedStore, default_out
+
+    c = CACHED[request.param]
+    nb = real_spec.expert_nbytes(real_spec.moe_layers[0])
+    kw = {}
+    if c["packed"]:
+        d = default_out(CONFIG)
+        if not (d / "manifest.json").exists():
+            pytest.skip("packed store not built (python -m storage.packer.pack)")
+        kw["store"] = PackedStore(d, ckpt_path=real_spec.path, nocache=False)
+    if c["prefetch"]:
+        kw["predictor"], _ = trained_predictor(CONFIG, c["prefetch"], real_spec)
+    cfg = CacheConfig(int(c["budget_gb"] * 1e9 // nb), 256, policy=c["policy"], phase_mode=c["phase_mode"],
+                      prefetch_slots=16 if c["prefetch"] else 0)
+    eng = build_engine(real_spec, "cached", real_manifest, nocache=False, cache_cfg=cfg, prefetch_m=8, **kw)
+    eng.golden_cfg = c
+    yield eng
+    close_engine(eng)
+
+
+@pytest.mark.parametrize("rid", _ids())
+def test_cached_matches_golden(cached_engine, meta, rid):
+    from runtime.mlx.engine import generate
+
+    c = cached_engine.golden_cfg
+    limit = int((c["budget_gb"] * 1e9 + 300 * 1.4e6) + 4 * 2**30)
+    g = load_golden(GDIR / f"{rid}.npz")
+    with MemWatch(max_footprint=limit) as w:
+        out = generate(cached_engine, g["prompt_ids"].tolist(), meta["max_new_tokens"],
+                       prefill_chunk=meta["prefill_chunk"], topk=meta["topk_logits"])
+    errs = compare(g, result_to_arrays(out))
+    assert not errs, errs
+    rt = cached_engine.runtime
+    assert not rt.cache.pins and not rt.pending
+    assert w.summary().peak_footprint <= limit

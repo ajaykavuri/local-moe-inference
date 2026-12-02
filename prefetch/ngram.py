@@ -64,6 +64,7 @@ class _Trigrams:
         self.cnt = np.zeros(0, np.float32)
         self.ckeys = np.zeros(0, np.int64)
         self.ccnt = np.zeros(0, np.float32)
+        self.lo = self.hi = self.e_of = np.zeros(0, np.int64)
 
     def fit(self, c1: np.ndarray, c2: np.ndarray, tgt: np.ndarray) -> None:
         """c1, c2, tgt: [T, k] rows aligned in time (one context pair set per target row)."""
@@ -83,6 +84,10 @@ class _Trigrams:
         keep[:, 1:] = cr[:, 1:] != cr[:, :-1]
         self.ckeys, ccnt = np.unique(cr[keep], return_counts=True)
         self.ccnt = ccnt.astype(np.float32)
+        # keys are sorted by (context, e): precompute each context's row range once
+        self.lo = np.searchsorted(self.keys, self.ckeys * E)
+        self.hi = np.searchsorted(self.keys, self.ckeys * E + E)
+        self.e_of = (self.keys % E).astype(np.int64)
 
     def smoothed_mean(self, c1: np.ndarray, c2: np.ndarray, lower: np.ndarray, alpha: float,
                       min_count: int) -> np.ndarray | None:
@@ -99,18 +104,17 @@ class _Trigrams:
         ok = n >= min_count
         if not ok.any():
             return None
-        ctx, n = ctx[ok], n[ok]
-        lo = np.searchsorted(self.keys, ctx * E)
-        hi = np.searchsorted(self.keys, ctx * E + E)
-        lens = hi - lo
-        R = len(ctx)
+        i, n = i[ok], n[ok]
+        lo, lens = self.lo[i], self.hi[i] - self.lo[i]
+        R = len(i)
         inv = 1.0 / (n + alpha)
-        acc = np.zeros(E, np.float64)
         tot = int(lens.sum())
         if tot:
             row = np.repeat(np.arange(R), lens)
             idx = np.repeat(lo - (np.cumsum(lens) - lens), lens) + np.arange(tot)
-            np.add.at(acc, self.keys[idx] - ctx[row] * E, self.cnt[idx] * inv[row])
+            acc = np.bincount(self.e_of[idx], weights=self.cnt[idx] * inv[row], minlength=E)
+        else:
+            acc = np.zeros(E)
         return acc / R + lower * float(np.mean(alpha * inv))
 
 

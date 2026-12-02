@@ -249,6 +249,7 @@ class SlotCache:
                     self.pf_used[k] = True
                     if k in self.inflight:
                         plan.waits.append(e)
+                    self._ev("pf_demand", k, k in self.inflight)   # lead time = this - read end (S2.7)
                 if not separate_prefill and k not in self.inflight:
                     # promote by relabel: same slot, now owned by the cache
                     old = self.ring if region == "ring" else self.pf
@@ -266,6 +267,7 @@ class SlotCache:
                         st.promotions += 1
             else:
                 st.misses += 1
+                self._ev("miss", k, phase)
                 slot = None if separate_prefill else self._cache_insert(k, phase, None)
                 if slot is None:
                     slot = self._ring_insert(k)

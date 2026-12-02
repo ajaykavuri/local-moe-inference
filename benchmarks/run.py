@@ -45,13 +45,15 @@ def main() -> None:
     ap.add_argument("--budget-gb", type=float, default=0.0, help="offload-fill / cached expert budget (1e9 bytes)")
     # cached mode (Sprint 2)
     ap.add_argument("--policy", default="lru")
-    ap.add_argument("--policy-kw", default="{}", help="JSON kwargs for the policy, e.g. '{\"lam\": 0.9997}'")
+    ap.add_argument("--policy-kw", default="{}", help="policy kwargs as JSON, or 'tuned' (configs/cache_tuned.json)")
     ap.add_argument("--phase-mode", choices=("shared", "separate"), default="shared")
     ap.add_argument("--allocation", choices=("global", "per_layer"), default="global")
     ap.add_argument("--ring-slots", type=int, default=256)
     ap.add_argument("--prefetch", default="none", choices=("none", "unigram", "spatial", "temporal", "combined", "trigram"))
     ap.add_argument("--prefetch-m", type=int, default=8)
     ap.add_argument("--prefetch-slots", type=int, help="default 2 x prefetch-m")
+    ap.add_argument("--prefetch-min-score", default="tuned",
+                    help="confidence cutoff on predicted membership, or 'tuned' (configs/prefetch_tuned.json, val-chosen)")
     ap.add_argument("--packed", nargs="?", const="default", help="read experts from the packed store (path or default)")
     ap.add_argument("--io-workers", type=int, default=16)
     ap.add_argument("--events", action="store_true", help="write the prefetch/cache event stream next to --out")
@@ -166,9 +168,20 @@ def cached_engine_kwargs(a, spec, manifest) -> dict:
     weights = None
     if a.allocation == "per_layer":
         weights = layer_weights_from_traces(load(dataset_dir(a.config)))
-    cfg = CacheConfig(int(a.budget_gb * 1e9 // nb), a.ring_slots, policy=a.policy, policy_kw=json.loads(a.policy_kw),
+    policy_kw = tuned_policy_kw(a.policy, a.budget_gb) if a.policy_kw == "tuned" else json.loads(a.policy_kw)
+    a.policy_kw_resolved = policy_kw
+    cfg = CacheConfig(int(a.budget_gb * 1e9 // nb), a.ring_slots, policy=a.policy, policy_kw=policy_kw,
                       allocation=a.allocation, layer_weights=weights, phase_mode=a.phase_mode, prefetch_slots=pf_slots)
     kw = {"cache_cfg": cfg, "io_workers": a.io_workers, "record_events": a.events, "prefetch_m": a.prefetch_m}
+    if a.prefetch != "none":
+        if a.prefetch_min_score == "tuned":
+            from common.sysinfo import REPO_ROOT
+
+            t = json.loads((REPO_ROOT / "configs/prefetch_tuned.json").read_text())["tiers"]
+            kw["prefetch_min_score"] = float(t[a.prefetch]["min_score"])
+        else:
+            kw["prefetch_min_score"] = float(a.prefetch_min_score)
+        a.prefetch_min_score_resolved = kw["prefetch_min_score"]
     if a.prefetch != "none":
         kw["predictor"], kw["predictor_desc"] = trained_predictor(a.config, a.prefetch, spec)
     if a.packed:
@@ -179,6 +192,17 @@ def cached_engine_kwargs(a, spec, manifest) -> dict:
     pd = kw.pop("predictor_desc", None)
     kw["predictor_desc"] = pd
     return kw
+
+
+def tuned_policy_kw(policy: str, budget_gb: float) -> dict:
+    """Policy parameters chosen on the VAL split by `python -m cache.tune` for this budget."""
+    from common.sysinfo import REPO_ROOT
+
+    t = json.loads((REPO_ROOT / "configs/cache_tuned.json").read_text())["budgets"]
+    key = min(t, key=lambda k: abs(float(k) - budget_gb))
+    if abs(float(key) - budget_gb) > 1e-6:
+        raise SystemExit(f"no tuned parameters for {budget_gb} GB (tuned: {sorted(t)}); run cache.tune")
+    return t[key][policy]["policy_kw"]
 
 
 def trained_predictor(config, tier: str, spec):
@@ -205,8 +229,12 @@ def cache_snapshot(eng):
     if eng.runtime is None:
         return None
     rt = eng.runtime
+    flat = {k: v for k, v in rt.stats.as_dict().items() if isinstance(v, (int, float))}
+    for ph, d in rt.stats.per_phase.items():       # per-phase timers (decode-only stall for S2.7)
+        for k, v in d.items():
+            flat[f"{ph}_{k}"] = v
     return {"phases": {p: dict(s.__dict__) for p, s in rt.cache.stats.items()}, "prefetch": dict(rt.cache.prefetch),
-            "rt": {k: v for k, v in rt.stats.as_dict().items() if isinstance(v, (int, float))}}
+            "rt": flat}
 
 
 def cache_delta(a, b):
@@ -218,7 +246,7 @@ def cache_delta(a, b):
         d["hit_rate"] = (d["hits"] + d["ring_hits"] + d["prefetch_hits"]) / d["accesses"] if d["accesses"] else None
         out[p] = d
     out["prefetch"] = {k: b["prefetch"][k] - a["prefetch"][k] for k in b["prefetch"]}
-    out["runtime"] = {k: b["rt"][k] - a["rt"][k] for k in b["rt"]}
+    out["runtime"] = {k: b["rt"][k] - a["rt"].get(k, 0) for k in b["rt"]}
     return out
 
 

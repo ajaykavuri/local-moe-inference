@@ -1,0 +1,110 @@
+{
+ "objective": "total hit rate (prefill+decode) on the val split, shared cache",
+ "budgets": {
+  "0.83": {
+   "lru": {
+    "policy_kw": {},
+    "val_total_hit": 0.18969035032182002,
+    "val_decode_hit": 0.23641871893672867
+   },
+   "2q": {
+    "policy_kw": {
+     "kin": 0.03
+    },
+    "val_total_hit": 0.19940647308994186,
+    "val_decode_hit": 0.238078684313397
+   },
+   "lrfu": {
+    "policy_kw": {
+     "lam": 0.9996928
+    },
+    "val_total_hit": 0.2015396352035509,
+    "val_decode_hit": 0.249286591835595
+   },
+   "lfu": {
+    "policy_kw": {
+     "half_life": 2256
+    },
+    "val_total_hit": 0.19815476443491897,
+    "val_decode_hit": 0.24527000614284916
+   },
+   "tinylfu": {
+    "policy_kw": {
+     "sample_factor": 20
+    },
+    "val_total_hit": 0.2617066639223784,
+    "val_decode_hit": 0.3158066677835483
+   }
+  },
+  "3.3": {
+   "lru": {
+    "policy_kw": {},
+    "val_total_hit": 0.43570087854510964,
+    "val_decode_hit": 0.5346582342100854
+   },
+   "2q": {
+    "policy_kw": {
+     "kin": 0.1
+    },
+    "val_total_hit": 0.4787623409077181,
+    "val_decode_hit": 0.5467177640029038
+   },
+   "lrfu": {
+    "policy_kw": {
+     "lam": 0.99992319
+    },
+    "val_total_hit": 0.4605594321113048,
+    "val_decode_hit": 0.5311135310213883
+   },
+   "lfu": {
+    "policy_kw": {
+     "half_life": 9024
+    },
+    "val_total_hit": 0.46327426401992,
+    "val_decode_hit": 0.5360976154576422
+   },
+   "tinylfu": {
+    "policy_kw": {
+     "sample_factor": 5
+    },
+    "val_total_hit": 0.49564866249505024,
+    "val_decode_hit": 0.5687077679119897
+   }
+  },
+  "8.3": {
+   "lru": {
+    "policy_kw": {},
+    "val_total_hit": 0.6949455132005485,
+    "val_decode_hit": 0.8215781537946054
+   },
+   "2q": {
+    "policy_kw": {
+     "kin": 0.03
+    },
+    "val_total_hit": 0.7518563096631014,
+    "val_decode_hit": 0.8101147595912213
+   },
+   "lrfu": {
+    "policy_kw": {
+     "lam": 0.99992319
+    },
+    "val_total_hit": 0.7398381168216668,
+    "val_decode_hit": 0.8287373652761489
+   },
+   "lfu": {
+    "policy_kw": {
+     "half_life": 9024
+    },
+    "val_total_hit": 0.7371534869985614,
+    "val_decode_hit": 0.8281649634221254
+   },
+   "tinylfu": {
+    "policy_kw": {
+     "sample_factor": 5
+    },
+    "val_total_hit": 0.7732483349702117,
+    "val_decode_hit": 0.8245225330876194
+   }
+  }
+ }
+}
