@@ -1,0 +1,311 @@
+"""Persistent expert cache + prefetch in the engine (Sprint 2 items 4, 5, 9, 10, 11, 13).
+
+Memory: ONE preallocated MLX tensor per weight role (`SlotPool`), shape [n_slots, ...], shared by
+all MoE layers (every Flint routed expert has the same shapes and quantization). Expert bytes are
+pread straight into a slot row through a writable zero-copy numpy view of that tensor, and cache
+hits are used in place: no per-call copy of cached weights (S2.9).
+
+Which slots hold what, pins, admission and eviction: `cache.manager.SlotCache`, the same object the
+trace simulator drives, fed the same calls.
+
+Bit-exactness (same rule as Sprint 1, extended in tests/test_pool_exactness.py): the inner SwitchGLU
+keeps num_experts = 256. mlx-vlm then passes sorted_indices=False to GatherQMM for calls with
+fewer than 4*256 = 1024 indices, and the kernel it picks does not depend on the weight tensor's
+leading dimension, so those calls compute DIRECTLY from the pool. Calls with >= 1024 indices
+(prefill chunks of >= 171 tokens) use the sorted path, where GatherQMM's B/E >= 4 check reads the
+weight tensor's leading dimension: those gather a compact [n_unique, ...] copy of their rows first
+(n_unique <= 256 keeps B/E >= 4, matching the full 256-expert stack).
+
+GPU-safety of in-place writes: a slot is written only while it is unpinned. Every slot a call uses
+stays pinned until the NEXT call's router readback (np.array(indices)) returns, which requires the
+GPU to have finished all earlier layers, including every kernel that read those slots.
+"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
+
+from cache.manager import CacheConfig, SlotCache
+
+_MX = {np.dtype(np.uint32): mx.uint32, np.dtype(np.uint16): mx.uint16, np.dtype(np.uint8): mx.uint8,
+       np.dtype(np.float16): mx.float16, np.dtype(np.float32): mx.float32}
+
+
+class SlotPool:
+    """role -> MLX array [n_slots, *per_expert_shape] (+ writable numpy views of the same memory)."""
+
+    def __init__(self, store, n_slots: int):
+        shapes = {}
+        for l, tensors in store.layers.items():
+            sig = {t.role: (t.shape, t.dtype) for t in tensors}
+            if shapes and sig != shapes:
+                raise ValueError(f"layer {l}: expert shapes differ across layers; SlotPool needs uniform experts")
+            shapes = sig
+        self.n_slots = n_slots
+        self.roles = tuple(store.roles)
+        self.bf16 = {r for r in self.roles if shapes[r][1] == np.dtype(np.uint16)}
+        self.arrays = {r: mx.zeros((n_slots, *shapes[r][0]), dtype=_MX[shapes[r][1]]) for r in self.roles}
+        mx.eval(list(self.arrays.values()))
+        self.host = {r: np.asarray(a) for r, a in self.arrays.items()}
+        for r, h in self.host.items():  # the reads below depend on these being views, not copies
+            if not (h.flags.writeable and not h.flags.owndata):
+                raise RuntimeError(f"pool tensor {r} is not exposed as a writable zero-copy view")
+        self.expert_nbytes = sum(int(np.prod(s)) * d.itemsize for s, d in shapes.values())
+        self.nbytes = self.expert_nbytes * n_slots
+
+    def tensor(self, role: str) -> mx.array:
+        a = self.arrays[role]
+        return a.view(mx.bfloat16) if role in self.bf16 else a
+
+
+@dataclass
+class CacheStats:
+    calls: int = 0
+    experts_requested: int = 0
+    demand_reads: int = 0
+    bytes_read: int = 0            # demand + prefetch bytes actually read
+    prefetch_bytes: int = 0
+    sync_ns: int = 0               # waiting for router indices (GPU work up to the router)
+    io_wait_ns: int = 0            # main thread blocked on demand reads
+    prefetch_wait_ns: int = 0      # main thread blocked on in-flight prefetches it needed
+    compact_calls: int = 0         # sorted-path calls that gathered a compact copy
+    pool_calls: int = 0            # calls computed straight from the pool (no weight copy)
+    per_phase: dict = field(default_factory=dict)
+
+    def as_dict(self) -> dict:
+        return dict(self.__dict__)
+
+
+class CacheRuntime:
+    """Owns the slot pool, the SlotCache, the I/O pool, the predictor and per-request state."""
+
+    def __init__(self, spec, store, cfg: CacheConfig, phase_ref: dict, *, predictor=None, prefetch_m: int = 8,
+                 io_workers: int = 16, record_events: bool = False):
+        from storage.io.aio import IOPool
+
+        if prefetch_m > 0 and predictor is not None and cfg.prefetch_slots < prefetch_m:
+            raise ValueError("prefetch_slots must be >= prefetch_m")
+        self.spec = spec
+        self.store = store
+        self.cfg = cfg
+        self.E = spec.num_experts
+        self.moe = list(spec.moe_layers)
+        self.pos = {l: i for i, l in enumerate(self.moe)}
+        self.phase = phase_ref
+        self.events: list | None = [] if record_events else None
+        self.cache = SlotCache(cfg, self.moe, self.E, events=self.events)
+        self.pool = SlotPool(store, cfg.total_slots)
+        self.io = IOPool(store, self.pool.host, workers=io_workers)
+        self.predictor = predictor
+        self.M = prefetch_m if predictor is not None else 0
+        self.stats = CacheStats()
+        self.pending: dict[int, object] = {}     # key -> Future of an in-flight prefetch
+        self.read_log: list = [] if record_events else None
+        self._reset_routes()
+        self.compact_threshold = 4 * self.E   # see module docstring
+
+    # ------------------------------------------------------------------ request lifecycle
+    def _reset_routes(self):
+        L = len(self.moe)
+        self.cur = [None] * L
+        self.prev = [None] * L
+        self.prev2 = [None] * L
+
+    def on_request_start(self) -> None:
+        self._drain()
+        self._reset_routes()
+        if self.predictor is not None:
+            self.predictor.reset_session()
+
+    def on_request_end(self) -> None:
+        """All GPU work is finished (generate evaluated the last logits): drain reads, unpin all."""
+        self._drain()
+        self.cache.release()
+
+    def _drain(self):
+        for k, fut in list(self.pending.items()):
+            try:
+                fut.result()
+                ok = True
+            except BaseException:
+                ok = False
+            self._finish_prefetch(k, fut, ok)
+
+    def close(self) -> None:
+        self._drain()
+        self.io.close()
+
+    # ------------------------------------------------------------------ prefetch bookkeeping
+    def _finish_prefetch(self, k, fut, ok):
+        self.pending.pop(k, None)
+        l, e = divmod(k, self.E)
+        if fut.cancelled():
+            ok = False
+        elif ok:
+            r = fut.result()
+            self.stats.bytes_read += r.nbytes
+            self.stats.prefetch_bytes += r.nbytes
+            if self.read_log is not None:
+                self.read_log.append(r)
+        self.cache.prefetch_done(l, e, ok)
+
+    def _reap(self):
+        for k, fut in list(self.pending.items()):
+            if fut.done():
+                self._finish_prefetch(k, fut, fut.exception() is None if not fut.cancelled() else False)
+
+    def _issue_prefetch(self, target_pos: int, scores: np.ndarray):
+        layer = self.moe[target_pos]
+        for e in self.predictor.top(scores, self.M):
+            e = int(e)
+            slot = self.cache.prefetch_reserve(layer, e)
+            if slot is None:
+                continue
+            fut = self.io.submit(layer, e, slot, "prefetch")
+            if fut is None:     # I/O queue full: give the slot back, never block on speculation
+                self.cache.prefetch_done(layer, e, ok=False)
+                continue
+            self.pending[layer * self.E + e] = fut
+
+    def _cancel_stale(self, layer: int, needed: set):
+        for k, fut in list(self.pending.items()):
+            l, e = divmod(k, self.E)
+            if l == layer and e not in needed and self.io.cancel(fut):
+                # never started: release its slot now. A read already running is left to finish; its
+                # expert stays in the prefetch FIFO and may still be used later.
+                self.cache.prefetch_cancel(l, e)
+                self._finish_prefetch(k, fut, False)
+
+    def _predict_next(self, pos: int, routes: np.ndarray):
+        """After layer `pos` of the current decode token routed: predict + prefetch the next MoE
+        layer (or layer 0 of the next token after the last layer)."""
+        p = self.predictor
+        L = len(self.moe)
+        self.cur[pos] = routes
+        if pos + 1 < L:
+            t = pos + 1
+            sp = (self.cur[pos - 1] if pos >= 1 else None, routes)
+            tm = (self.prev2[t], self.prev[t])
+        else:
+            t = 0
+            sp = (None, None)
+            tm = (self.prev[0], self.cur[0])
+        self._issue_prefetch(t, p.score(t, sp, tm))
+        if pos == L - 1:        # token complete
+            if all(r is not None for r in self.prev):
+                p.observe_token(np.stack(self.prev), np.stack(self.cur))
+            self.prev2, self.prev, self.cur = self.prev, self.cur, [None] * L
+
+    # ------------------------------------------------------------------ the MoE call
+    def run(self, mod: "CachedSwitchGLU", x, indices, args, kwargs):
+        st = self.stats
+        layer = mod.layer
+        phase = self.phase.get("phase", "decode")
+        t0 = time.perf_counter_ns()
+        ids = np.array(indices)                       # sync: GPU finished everything up to this router
+        st.sync_ns += time.perf_counter_ns() - t0
+        self._reap()
+        self.cache.release()                          # earlier calls' kernels are complete (see docstring)
+        uniq = np.unique(ids)
+        plan = self.cache.access(layer, uniq, phase)
+        st.calls += 1
+        st.experts_requested += len(uniq)
+        ph = st.per_phase.setdefault(phase, {"calls": 0, "experts": 0, "reads": 0})
+        ph["calls"] += 1
+        ph["experts"] += len(uniq)
+
+        # experts whose prefetch is still in flight: wait (never read twice); demand-read on failure
+        reads = list(plan.reads)
+        if plan.waits:
+            tw = time.perf_counter_ns()
+            slot_of = dict(zip(plan.experts, plan.slots))
+            for e in plan.waits:
+                k = layer * self.E + e
+                fut = self.pending.get(k)
+                ok = False
+                if fut is not None:
+                    try:
+                        fut.result()
+                        ok = not fut.cancelled()
+                    except BaseException:
+                        ok = False
+                    self._finish_prefetch(k, fut, ok)
+                if not ok:
+                    self.cache.prefetch_failed_demanded(layer, e)
+                    reads.append((e, slot_of[e]))
+            st.prefetch_wait_ns += time.perf_counter_ns() - tw
+        if reads:
+            tr = time.perf_counter_ns()
+            res = self.io.read_now([(layer, e, s) for e, s in reads], "demand")
+            st.io_wait_ns += time.perf_counter_ns() - tr
+            st.demand_reads += len(res)
+            ph["reads"] += len(res)
+            for r in res:
+                st.bytes_read += r.nbytes
+            if self.read_log is not None:
+                self.read_log.extend(res)
+        if self.pending:
+            self._cancel_stale(layer, set(int(e) for e in uniq))
+        if self.M and phase == "decode":
+            self._predict_next(self.pos[layer], ids.reshape(-1).astype(np.int64))
+        elif phase == "prefill":
+            # temporal context for the first decode token: the prompt's last (two) routed rows
+            flat = ids.reshape(-1, ids.shape[-1])
+            pos = self.pos[layer]
+            self.prev[pos] = flat[-1].astype(np.int64)
+            self.prev2[pos] = flat[-2].astype(np.int64) if len(flat) >= 2 else None
+        return self._compute(mod, x, ids, plan, args, kwargs)
+
+    def _compute(self, mod, x, ids, plan, args, kwargs):
+        lut = np.zeros(self.E, dtype=ids.dtype)
+        if ids.size < self.compact_threshold:
+            self.stats.pool_calls += 1
+            lut[plan.experts] = np.asarray(plan.slots, dtype=ids.dtype)
+            w = {r: self.pool.tensor(r) for r in self.pool.roles}
+        else:
+            self.stats.compact_calls += 1
+            rows = mx.array(np.asarray(plan.slots, dtype=np.uint32))
+            w = {r: self.pool.tensor(r)[rows] for r in self.pool.roles}
+            lut[plan.experts] = np.arange(len(plan.experts), dtype=ids.dtype)
+        idx = mx.array(lut[ids])
+        inner = mod._inner
+        try:
+            for p in ("gate_proj", "up_proj", "down_proj"):
+                lin = getattr(inner, p)
+                lin.weight, lin.scales, lin.biases = w[f"{p}.weight"], w[f"{p}.scales"], w[f"{p}.biases"]
+            return inner(x, idx, *args, **kwargs)
+        finally:
+            for p, kv in mod._placeholder.items():
+                lin = getattr(inner, p)
+                lin.weight, lin.scales, lin.biases = kv["weight"], kv["scales"], kv["biases"]
+
+
+class CachedSwitchGLU(nn.Module):
+    def __init__(self, layer_id: int, runtime: CacheRuntime, num_experts: int, input_dims: int, hidden_dims: int,
+                 quant: dict[str, dict]):
+        super().__init__()
+        from mlx_vlm.models.switch_layers import SwitchGLU
+
+        inner = SwitchGLU(input_dims, hidden_dims, 1)
+        for proj in ("gate_proj", "up_proj", "down_proj"):
+            q = quant[proj]
+            setattr(inner, proj, getattr(inner, proj).to_quantized(q["group_size"], q["bits"], q.get("mode", "affine")))
+        inner.num_experts = num_experts      # keep the FULL count: see module docstring
+        inner.freeze()
+        self._inner = inner
+        self._placeholder = {p: {k: getattr(inner, p)[k] for k in ("weight", "scales", "biases")}
+                            for p in ("gate_proj", "up_proj", "down_proj")}
+        self._layer = layer_id
+        self._rt = runtime
+
+    @property
+    def layer(self) -> int:
+        return self._layer
+
+    def __call__(self, x, indices, *args, **kwargs):
+        return self._rt.run(self, x, indices, args, kwargs)

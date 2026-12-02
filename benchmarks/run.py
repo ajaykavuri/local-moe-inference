@@ -28,8 +28,12 @@ from traces.prompts import load_suite, render
 
 
 def select(suite, split: str | None, ids: list[str] | None, limit: int | None):
-    if ids:  # explicit ids override the split filter
-        return [r for r in suite if r["id"] in ids]
+    if ids:  # explicit ids override the split filter; their ORDER is kept (workloads depend on it)
+        by_id = {r["id"]: r for r in suite}
+        missing = [i for i in ids if i not in by_id]
+        if missing:
+            raise SystemExit(f"unknown request ids: {missing}")
+        return [by_id[i] for i in ids]
     rs = [r for r in suite if split in (None, "all") or r["split"] == split]
     return rs[:limit] if limit else rs
 
@@ -37,8 +41,21 @@ def select(suite, split: str | None, ids: list[str] | None, limit: int | None):
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="configs/flint.yaml")
-    ap.add_argument("--mode", choices=("resident", "offload", "offload-fill"), required=True)
-    ap.add_argument("--budget-gb", type=float, default=0.0, help="offload-fill expert budget")
+    ap.add_argument("--mode", choices=("resident", "offload", "offload-fill", "cached"), required=True)
+    ap.add_argument("--budget-gb", type=float, default=0.0, help="offload-fill / cached expert budget (1e9 bytes)")
+    # cached mode (Sprint 2)
+    ap.add_argument("--policy", default="lru")
+    ap.add_argument("--policy-kw", default="{}", help="JSON kwargs for the policy, e.g. '{\"lam\": 0.9997}'")
+    ap.add_argument("--phase-mode", choices=("shared", "separate"), default="shared")
+    ap.add_argument("--allocation", choices=("global", "per_layer"), default="global")
+    ap.add_argument("--ring-slots", type=int, default=256)
+    ap.add_argument("--prefetch", default="none", choices=("none", "unigram", "spatial", "temporal", "combined", "trigram"))
+    ap.add_argument("--prefetch-m", type=int, default=8)
+    ap.add_argument("--prefetch-slots", type=int, help="default 2 x prefetch-m")
+    ap.add_argument("--packed", nargs="?", const="default", help="read experts from the packed store (path or default)")
+    ap.add_argument("--io-workers", type=int, default=16)
+    ap.add_argument("--events", action="store_true", help="write the prefetch/cache event stream next to --out")
+    ap.add_argument("--prefill-chunk", type=int, help="override runtime.prefill_chunk")
     ap.add_argument("--split", default="test")
     ap.add_argument("--ids", nargs="*")
     ap.add_argument("--bench-set", action="store_true", help="use benchmark.ids / max_new_tokens / repeats from the config")
@@ -54,8 +71,11 @@ def main() -> None:
     ap.add_argument("--max-swap-growth-gb", type=float, default=1.0, help="watchdog: abort if system swap grows more")
     a = ap.parse_args()
     if a.max_footprint_gb is None:
-        # offload-fill holds up to budget_gb of experts on top of the ~2 GiB E1 working set.
-        a.max_footprint_gb = {"resident": 21.0, "offload-fill": (a.budget_gb or 0) + 4.0}.get(a.mode, 8.0)
+        # offload-fill / cached hold up to budget_gb of experts on top of the ~2 GiB E1 working set
+        # (cached also preallocates the ring + prefetch slots).
+        extra = (a.ring_slots + (a.prefetch_slots or 2 * a.prefetch_m)) * 1.4e-3 if a.mode == "cached" else 0.0
+        a.max_footprint_gb = {"resident": 21.0, "offload-fill": (a.budget_gb or 0) + 4.0,
+                              "cached": (a.budget_gb or 0) * 1e9 / 2**30 + extra + 4.0}.get(a.mode, 8.0)
     guard = {"max_footprint": int(a.max_footprint_gb * 2**30), "max_swap_growth": int(a.max_swap_growth_gb * 2**30)}
 
     cfg = load_model_config(a.config)
@@ -68,16 +88,24 @@ def main() -> None:
 
     tok = AutoTokenizer.from_pretrained(str(spec.path))
     reqs = select(load_suite(), a.split, a.ids, a.limit)
-    chunk = cfg["runtime"]["prefill_chunk"]
+    chunk = a.prefill_chunk or cfg["runtime"]["prefill_chunk"]
 
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     if a.cache == "cold":
         evict_checkpoint(spec.path)
+    extra = cached_engine_kwargs(a, spec, manifest) if a.mode == "cached" else {}
+    predictor_desc = extra.pop("predictor_desc", None)
     with MemWatch(**guard) as load_watch:
-        eng = build_engine(spec, a.mode, manifest, nocache=not a.no_nocache, budget_bytes=int(a.budget_gb * 1e9))
+        eng = build_engine(spec, a.mode, manifest, nocache=not a.no_nocache, budget_bytes=int(a.budget_gb * 1e9), **extra)
     header = {"type": "header", **run_manifest(), "args": vars(a), "model": cfg["model"], "prefill_chunk": chunk,
               "load_s": eng.load_s, "load_mem": load_watch.summary().as_dict(), "n_requests": len(reqs)}
+    if eng.runtime is not None:
+        header["cache_cfg"] = {k: v for k, v in vars(eng.runtime.cfg).items() if k != "layer_weights"}
+        header["pool_bytes"] = eng.runtime.pool.nbytes
+        header["store"] = type(eng.store).__name__
+        header["predictor"] = predictor_desc
+    ev_f = open(out.with_suffix(".events.jsonl"), "w") if a.events and eng.runtime is not None else None
     with open(out, "w") as f:
         f.write(json.dumps(header) + "\n")
         for rep in range(a.repeats):
@@ -86,6 +114,7 @@ def main() -> None:
                 if a.cache == "cold":
                     evict_checkpoint(spec.path)
                 s0 = dict(eng.stats.as_dict())
+                c0 = cache_snapshot(eng)
                 mx.reset_peak_memory()
                 with MemWatch(**guard) as w:
                     t0 = time.perf_counter()
@@ -94,6 +123,7 @@ def main() -> None:
                 m = w.summary()
                 s1 = eng.stats.as_dict()
                 delta = {k: s1[k] - s0[k] for k in s1 if isinstance(s1[k], (int, float))}
+                cdelta = cache_delta(c0, cache_snapshot(eng))
                 row = {
                     "type": "request", "id": r["id"], "category": r["category"], "repeat": rep, "mode": a.mode,
                     "cache": a.cache, "prompt_tokens": len(ids), "new_tokens": len(g.tokens),
@@ -106,11 +136,108 @@ def main() -> None:
                     "offload": delta, "resident_expert_bytes": eng.residency.resident_bytes() if eng.residency else None,
                     "kv_bytes": g.kv_bytes, "mlx_active_after": mx.get_active_memory(),
                 }
+                if cdelta is not None:
+                    row["cache"] = a.cache
+                    row["cache_stats"] = cdelta
+                    row["resident_expert_bytes"] = eng.runtime.cache.counts()["cache"] * eng.runtime.pool.expert_nbytes
+                    if ev_f is not None:
+                        write_events(ev_f, eng, r["id"], rep)
                 f.write(json.dumps(row) + "\n")
                 f.flush()
+                hit = (f" dec-hit={cdelta['decode']['hit_rate']:.3f}" if cdelta and cdelta["decode"]["accesses"] else "")
                 print(f"[{rep}] {r['id']:28s} p={len(ids):5d} ttft={g.ttft_s:7.2f}s tpot={g.tpot_s*1e3:7.1f}ms "
-                      f"peak={m.peak_footprint/2**30:5.2f}GiB swapΔ={m.swap_delta/2**20:+.0f}MB {m.worst_pressure}"
+                      f"peak={m.peak_footprint/2**30:5.2f}GiB swapΔ={m.swap_delta/2**20:+.0f}MB {m.worst_pressure}{hit}"
                       + ("  INVALID_SWAP" if m.invalid_swap else ""), flush=True)
+    if ev_f is not None:
+        ev_f.close()
+    from runtime.mlx.engine import close_engine
+
+    close_engine(eng)
+
+
+# ----------------------------------------------------------------------------- cached-mode helpers
+def cached_engine_kwargs(a, spec, manifest) -> dict:
+    from cache.manager import CacheConfig
+    from cache.sim import layer_weights_from_traces, load
+    from traces.collect import dataset_dir
+
+    nb = spec.expert_nbytes(spec.moe_layers[0])
+    pf_slots = (a.prefetch_slots or 2 * a.prefetch_m) if a.prefetch != "none" else 0
+    weights = None
+    if a.allocation == "per_layer":
+        weights = layer_weights_from_traces(load(dataset_dir(a.config)))
+    cfg = CacheConfig(int(a.budget_gb * 1e9 // nb), a.ring_slots, policy=a.policy, policy_kw=json.loads(a.policy_kw),
+                      allocation=a.allocation, layer_weights=weights, phase_mode=a.phase_mode, prefetch_slots=pf_slots)
+    kw = {"cache_cfg": cfg, "io_workers": a.io_workers, "record_events": a.events, "prefetch_m": a.prefetch_m}
+    if a.prefetch != "none":
+        kw["predictor"], kw["predictor_desc"] = trained_predictor(a.config, a.prefetch, spec)
+    if a.packed:
+        from storage.packer.pack import PackedStore, default_out
+
+        path = default_out(a.config) if a.packed == "default" else Path(a.packed)
+        kw["store"] = PackedStore(path, ckpt_path=spec.path, nocache=not a.no_nocache)
+    pd = kw.pop("predictor_desc", None)
+    kw["predictor_desc"] = pd
+    return kw
+
+
+def trained_predictor(config, tier: str, spec):
+    """Fit on the TRAIN split with the hyperparameters chosen on VAL by prefetch.offline_eval."""
+    from cache.sim import load
+    from common.sysinfo import REPO_ROOT
+    from prefetch.ngram import NgramConfig, NgramPredictor
+    from prefetch.offline_eval import sequences
+    from traces.collect import dataset_dir
+
+    best = {}
+    p = REPO_ROOT / "reports/data/sprint2_predictor_offline.json"
+    if p.exists():
+        best = json.loads(p.read_text()).get("best_params", {})
+    kw = {"spatial": best.get("spatial", {}), "temporal": best.get("temporal", {}), "combined": best.get("combined", {}),
+          "trigram": best.get("trigram", {}), "unigram": {}}[tier]
+    ds = load(dataset_dir(config))
+    pred = NgramPredictor(ds.num_experts, len(ds.moe_layers), NgramConfig(tier=tier, **kw))
+    pred.fit(list(sequences(ds, "train").values()))
+    return pred, {"tier": tier, "params": kw, "trained_on": "train split"}
+
+
+def cache_snapshot(eng):
+    if eng.runtime is None:
+        return None
+    rt = eng.runtime
+    return {"phases": {p: dict(s.__dict__) for p, s in rt.cache.stats.items()}, "prefetch": dict(rt.cache.prefetch),
+            "rt": {k: v for k, v in rt.stats.as_dict().items() if isinstance(v, (int, float))}}
+
+
+def cache_delta(a, b):
+    if a is None:
+        return None
+    out = {}
+    for p in b["phases"]:
+        d = {k: b["phases"][p][k] - a["phases"][p][k] for k in b["phases"][p]}
+        d["hit_rate"] = (d["hits"] + d["ring_hits"] + d["prefetch_hits"]) / d["accesses"] if d["accesses"] else None
+        out[p] = d
+    out["prefetch"] = {k: b["prefetch"][k] - a["prefetch"][k] for k in b["prefetch"]}
+    out["runtime"] = {k: b["rt"][k] - a["rt"][k] for k in b["rt"]}
+    return out
+
+
+def write_events(f, eng, rid, rep) -> None:
+    """Event stream (spec §12.1, second list): cache events from SlotCache + per-read I/O records."""
+    rt = eng.runtime
+    E = rt.E
+    for ev in rt.events or []:
+        t_ns, t_logical, kind, key, *rest = ev
+        layer, expert = divmod(key, E)
+        f.write(json.dumps({"req": rid, "rep": rep, "t_ns": t_ns, "t": t_logical, "event": kind, "layer": layer,
+                            "expert": expert, "detail": [str(x) for x in rest]}) + "\n")
+    for r in rt.read_log or []:
+        f.write(json.dumps({"req": rid, "rep": rep, "event": "read", "kind": r.kind, "layer": r.layer, "expert": r.expert,
+                            "submit_ns": r.submit_ns, "start_ns": r.start_ns, "end_ns": r.end_ns, "bytes": r.nbytes}) + "\n")
+    if rt.events is not None:
+        rt.events.clear()
+    if rt.read_log is not None:
+        rt.read_log.clear()
 
 
 if __name__ == "__main__":

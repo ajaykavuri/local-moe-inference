@@ -10,6 +10,7 @@ from __future__ import annotations
 import fcntl
 import json
 import os
+import threading
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -20,6 +21,17 @@ from storage.manifest.build import expert_checksum, file_sha256, hf_blob_sha256
 
 F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
 NP_DTYPE = {"U32": np.uint32, "BF16": np.uint16, "F16": np.float16, "F32": np.float32, "U8": np.uint8}
+
+
+def aligned_empty(shape, dtype) -> np.ndarray:
+    """Page-aligned (mmap-backed) array. Measured on this Mac: an F_NOCACHE preadv into misaligned
+    destination buffers costs ~1.4 ms per 1.3 MB expert vs ~0.42 ms page-aligned (the kernel cannot DMA
+    straight into the user buffer). The engine's MLX slot pool rows are already 16 KiB-aligned."""
+    import mmap
+
+    n = int(np.prod(shape)) * np.dtype(dtype).itemsize
+    buf = mmap.mmap(-1, max(n, 1))
+    return np.frombuffer(buf, dtype=dtype, count=int(np.prod(shape))).reshape(shape)
 
 
 class StoreIntegrityError(RuntimeError):
@@ -78,6 +90,7 @@ class ExpertStore:
         }
         self.expert_nbytes = {int(l): v["expert_nbytes"] for l, v in manifest["layers"].items()}
         self.stats = ReadStats()
+        self._stats_lock = threading.Lock()  # read_into runs on IOPool worker threads
 
     # ------------------------------------------------------------------ integrity
     def _verify_shards(self, mode: str) -> None:
@@ -112,8 +125,8 @@ class ExpertStore:
         return [(t.role, t.shard, t.base + expert * t.stride, t.stride) for t in self.layers[layer]]
 
     def alloc(self, layer: int, n: int) -> dict[str, np.ndarray]:
-        """Destination buffers for n experts of `layer`: role -> array [n, *per_expert_shape]."""
-        return {t.role: np.empty((n, *t.shape), dtype=t.dtype) for t in self.layers[layer]}
+        """Destination buffers for n experts of `layer`: role -> page-aligned array [n, *per_expert_shape]."""
+        return {t.role: aligned_empty((n, *t.shape), t.dtype) for t in self.layers[layer]}
 
     def read_into(self, layer: int, expert: int, bufs: dict[str, np.ndarray], row: int) -> ReadStats:
         st = ReadStats(experts=1)
@@ -129,7 +142,8 @@ class ExpertStore:
         st.syscall_ns = time.perf_counter_ns() - t0
         if self.log_reads:
             st.reads.append((layer, expert, st.bytes, st.syscall_ns))
-        self.stats.add(st)
+        with self._stats_lock:
+            self.stats.add(st)
         return st
 
     def read_experts(self, layer: int, experts) -> tuple[dict[str, np.ndarray], ReadStats]:

@@ -21,7 +21,7 @@ from runtime.mlx.offload import FillUntilBudget, NoCache, OffloadedSwitchGLU, Of
 from runtime.mlx.routing import RouteRecorder
 from storage.io.store import ExpertStore
 
-MODES = ("resident", "offload", "offload-fill")
+MODES = ("resident", "offload", "offload-fill", "cached")
 
 
 @dataclass
@@ -35,6 +35,7 @@ class Engine:
     phase: dict = field(default_factory=dict)
     load_s: float = 0.0
     prev_wired_limit: int | None = None
+    runtime: object | None = None      # CacheRuntime in "cached" mode
 
 
 DEFAULT_MLX_CACHE_LIMIT = 512 * 2**20
@@ -42,7 +43,8 @@ DEFAULT_MLX_CACHE_LIMIT = 512 * 2**20
 
 def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None = None, *,
                  nocache: bool = True, budget_bytes: int = 0, verify: str = "auto",
-                 mlx_cache_limit: int | None = DEFAULT_MLX_CACHE_LIMIT) -> Engine:
+                 mlx_cache_limit: int | None = DEFAULT_MLX_CACHE_LIMIT, cache_cfg=None, predictor=None,
+                 prefetch_m: int = 8, io_workers: int = 16, store=None, record_events: bool = False) -> Engine:
     """mlx_cache_limit: cap on MLX's freed-buffer cache in offload modes. Slot tensors have a
     different size on nearly every call, so uncapped the allocator cache grows ~0.25 GB per MoE
     layer during prefill (measured: 8 GiB by layer 28 of one 512-token chunk); 512 MiB keeps a
@@ -65,16 +67,28 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
     if mode != "resident":
         if manifest is None:
             raise ValueError("offload modes need the expert manifest")
-        eng.store = ExpertStore(manifest, spec.path, nocache=nocache, verify=verify)
-        eng.residency = (NoCache(eng.store, eng.stats) if mode == "offload"
-                         else FillUntilBudget(eng.store, eng.stats, budget_bytes))
+        eng.store = store if store is not None else ExpertStore(manifest, spec.path, nocache=nocache, verify=verify)
         cfg = spec.config
-        for l in spec.moe_layers:
-            block = lm.model.layers[l].mlp
-            quant = {p: spec.proj_quant(l, p) for p in ("gate_proj", "up_proj", "down_proj")}
-            # Replacing the module drops the lazily-loaded stacked expert arrays unread.
-            block.switch_mlp = OffloadedSwitchGLU(l, eng.residency, spec.num_experts, cfg["hidden_size"],
-                                                  cfg["moe_intermediate_size"], quant, eng.phase)
+        if mode == "cached":
+            from runtime.mlx.cached import CachedSwitchGLU, CacheRuntime
+
+            if cache_cfg is None:
+                raise ValueError("cached mode needs cache_cfg (cache.manager.CacheConfig)")
+            eng.runtime = CacheRuntime(spec, eng.store, cache_cfg, eng.phase, predictor=predictor,
+                                       prefetch_m=prefetch_m, io_workers=io_workers, record_events=record_events)
+            quant = {p: spec.proj_quant(spec.moe_layers[0], p) for p in ("gate_proj", "up_proj", "down_proj")}
+            for l in spec.moe_layers:
+                lm.model.layers[l].mlp.switch_mlp = CachedSwitchGLU(l, eng.runtime, spec.num_experts, cfg["hidden_size"],
+                                                                    cfg["moe_intermediate_size"], quant)
+        else:
+            eng.residency = (NoCache(eng.store, eng.stats) if mode == "offload"
+                             else FillUntilBudget(eng.store, eng.stats, budget_bytes))
+            for l in spec.moe_layers:
+                block = lm.model.layers[l].mlp
+                quant = {p: spec.proj_quant(l, p) for p in ("gate_proj", "up_proj", "down_proj")}
+                # Replacing the module drops the lazily-loaded stacked expert arrays unread.
+                block.switch_mlp = OffloadedSwitchGLU(l, eng.residency, spec.num_experts, cfg["hidden_size"],
+                                                      cfg["moe_intermediate_size"], quant, eng.phase)
     _materialize_by_shard(lm, spec)
     eng.load_s = time.perf_counter() - t0
     return eng
@@ -114,6 +128,9 @@ def _materialize_by_shard(lm, spec: FlintSpec) -> None:
 
 def close_engine(eng: Engine) -> None:
     """Release file descriptors and MLX buffers held by an engine."""
+    if eng.runtime is not None:
+        eng.runtime.close()
+        eng.runtime = None
     if eng.store is not None:
         eng.store.close()
     eng.lm = None
@@ -153,9 +170,14 @@ def generate(eng: Engine, prompt_ids: list[int], max_new_tokens: int, *, prefill
     """Greedy generation. The route hook (if any) is always removed again, even on exceptions or a
     MemWatch interrupt, so engines can be reused across requests without accumulating wrappers."""
     rec = RouteRecorder(eng.spec.moe_layers).install(eng.lm) if record_routes else None
+    if eng.runtime is not None:
+        eng.runtime.on_request_start()
     try:
         return _generate(eng, rec, prompt_ids, max_new_tokens, prefill_chunk, topk, stop_on_eos)
     finally:
+        if eng.runtime is not None:
+            mx.synchronize()            # no kernel may still read a slot before pins are dropped
+            eng.runtime.on_request_end()
         if rec is not None:
             rec.uninstall()
 
