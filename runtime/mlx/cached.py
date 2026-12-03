@@ -78,6 +78,10 @@ class CacheStats:
     prefetch_wait_ns: int = 0      # main thread blocked on in-flight prefetches it needed
     compact_calls: int = 0         # sorted-path calls that gathered a compact copy
     pool_calls: int = 0            # calls computed straight from the pool (no weight copy)
+    stage_wasted_bytes: int = 0    # layer-major prefill: read ahead, then not selected by the router
+    stage_busy_ns: int = 0         # ... time with at least one SSD read in flight (union of the reads)
+    stage_layers: int = 0          # ... MoE layers processed
+    stage_layers_waited: int = 0   # ... MoE layers whose experts were not all there when routing finished
     per_phase: dict = field(default_factory=dict)
 
     def as_dict(self) -> dict:
@@ -311,11 +315,13 @@ class CacheRuntime:
             self._predict_next(self.pos[layer], ids.reshape(-1).astype(np.int64))
         elif phase == "prefill":
             # temporal context for the first decode token: the prompt's last (two) routed rows
-            flat = ids.reshape(-1, ids.shape[-1])
-            pos = self.pos[layer]
-            self.prev[pos] = flat[-1].astype(np.int64)
-            self.prev2[pos] = flat[-2].astype(np.int64) if len(flat) >= 2 else None
+            self.note_prompt_routes(self.pos[layer], ids)
         return out
+
+    def note_prompt_routes(self, pos: int, ids: np.ndarray) -> None:
+        flat = ids.reshape(-1, ids.shape[-1])
+        self.prev[pos] = flat[-1].astype(np.int64)
+        self.prev2[pos] = flat[-2].astype(np.int64) if len(flat) >= 2 else None
 
     def _compute(self, mod, x, ids, plan, args, kwargs):
         lut = np.zeros(self.E, dtype=ids.dtype)
@@ -328,7 +334,11 @@ class CacheRuntime:
             rows = mx.array(np.asarray(plan.slots, dtype=np.uint32))
             w = {r: self.pool.tensor(r)[rows] for r in self.pool.roles}
             lut[plan.experts] = np.arange(len(plan.experts), dtype=ids.dtype)
-        idx = mx.array(lut[ids])
+        return self.apply(mod, w, x, mx.array(lut[ids]), args, kwargs)
+
+    @staticmethod
+    def apply(mod, w: dict, x, idx, args=(), kwargs={}):
+        """Run the upstream SwitchGLU with weight tensors `w` (role -> [n, ...]) and row indices `idx`."""
         inner = mod._inner
         try:
             for p in ("gate_proj", "up_proj", "down_proj"):

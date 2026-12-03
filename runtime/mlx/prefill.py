@@ -1,0 +1,294 @@
+"""Layer-major prefill with double-buffered expert reads (Sprint 3 items 1 and 8).
+
+Chunk-major prefill (runtime.mlx.engine) pushes one 512-token chunk through all layers, then the next
+chunk, and re-reads most of every layer's experts for every chunk. Here ALL chunks go through layer l
+before any enters layer l+1, so a prompt reads each expert at most once.
+
+Per MoE layer:
+  1. attention and router for every chunk, in order (the KV cache sees the same updates as before);
+  2. the router readback gives the exact set of experts this prompt needs from the layer;
+     queued reads of other experts are cancelled, missing ones are submitted;
+  3. reads of layer l+1 start filling the OTHER buffer, behind layer l's remaining reads;
+  4. experts run for every chunk from the first buffer, while the SSD works on layer l+1.
+
+Read-ahead is therefore a guess only about WHICH experts of a known layer will be needed, and a long
+prompt needs ~224 of 256. `hot` orders the guesses, so that what has landed before the router speaks
+is likely to be useful.
+
+Exactness: a buffer holds one whole layer with expert e at row e, [256, ...], the layout of the
+unmodified model. Every kernel gets the same shapes, indices and inputs as fully resident execution,
+so nothing is remapped or gathered; rows the router did not select are never touched. The order of
+(layer, chunk) steps changes, their inputs do not.
+
+The decode cache is read (an expert it holds is copied from RAM, not from SSD) and never modified.
+
+Buffer life cycle: free -> reading -> ready -> in_use -> free. `in_use -> free` happens only after a
+router readback that depends on every kernel that used the buffer, i.e. the GPU is done with it. Reads
+are submitted only while a buffer is in `reading`, and it leaves that state only when none is running.
+"""
+
+from __future__ import annotations
+
+import time
+
+import mlx.core as mx
+import numpy as np
+
+from storage.io.aio import IOPool
+from storage.io.store import ReadStats
+
+_NEXT = {("free", "reading"), ("reading", "ready"), ("ready", "in_use"), ("in_use", "free"),
+         ("reading", "free"), ("ready", "free")}      # the last two: abort only
+
+
+class _Source:
+    """IOPool reads through this: RAM copy for experts the decode cache holds, SSD for the rest."""
+
+    def __init__(self, store, cache_host: dict):
+        self.store = store
+        self.cache_host = cache_host
+        self.resident: dict[int, int] = {}     # layer * E + expert -> cache slot; fixed during a prefill
+        self.E = store.num_experts
+
+    def read_into(self, layer: int, expert: int, bufs: dict, row: int) -> ReadStats:
+        slot = self.resident.get(layer * self.E + expert)
+        if slot is None:
+            return self.store.read_into(layer, expert, bufs, row)
+        for role, dst in bufs.items():
+            dst[row] = self.cache_host[role][slot]
+        return ReadStats()
+
+
+class StageBuffers:
+    """Two whole-layer expert buffers with explicit states. Main thread only (reads run in the IOPool)."""
+
+    def __init__(self, store, cache_host: dict, *, workers: int = 16):
+        from runtime.mlx.cached import SlotPool
+
+        self.E = store.num_experts
+        self.pool = SlotPool(store, 2 * self.E)
+        self.src = _Source(store, cache_host)
+        self.io = IOPool(self.src, self.pool.host, workers=workers, queue_limit=4 * self.E)
+        self.state = ["free", "free"]
+        self.owner: list[int | None] = [None, None]
+        self.futs: list[dict] = [{}, {}]
+        self.log: list | None = None        # set to [] to record (t_ns, buffer, from, to, layer)
+
+    def _to(self, b: int, new: str) -> None:
+        old = self.state[b]
+        if (old, new) not in _NEXT:
+            raise RuntimeError(f"stage buffer {b} (layer {self.owner[b]}): illegal transition {old} -> {new}")
+        self.state[b] = new
+        if self.log is not None:
+            self.log.append((time.perf_counter_ns(), b, old, new, self.owner[b]))
+
+    def begin(self, b: int, layer: int, experts=()) -> None:
+        """Claim a free buffer for `layer` and queue reads of `experts`, most likely first."""
+        if self.state[b] == "free":
+            self.owner[b] = layer
+        self._to(b, "reading")
+        self.futs[b] = {}
+        for e in experts:
+            self._submit(b, int(e), "prefetch")
+
+    def _submit(self, b: int, e: int, kind: str) -> None:
+        fut = self.io.submit(self.owner[b], e, b * self.E + e, kind)
+        if fut is not None:                 # None: queue full; require() asks for it again if needed
+            self.futs[b][e] = fut
+
+    def require(self, b: int, needed) -> bool:
+        """The router has chosen: drop queued reads of other experts, submit what is missing.
+        Returns whether everything needed had already landed."""
+        assert self.state[b] == "reading"
+        need = {int(e) for e in needed}
+        for e in [e for e in self.futs[b] if e not in need]:
+            if self.io.cancel(self.futs[b][e]):
+                del self.futs[b][e]
+        ready = all(e in self.futs[b] and self.futs[b][e].done() for e in need)
+        for e in sorted(need - self.futs[b].keys()):
+            self._submit(b, e, "demand")
+        return ready
+
+    def finish(self, b: int, needed) -> list:
+        """Wait for every read of the buffer (also unneeded ones already running), retrying a failed
+        needed read once. Returns the ReadResults; afterwards the buffer is `ready`."""
+        need, out = {int(e) for e in needed}, []
+        failed = []
+        for e, f in self.futs[b].items():
+            try:
+                out.append(f.result())
+            except Exception:
+                failed.append(e)
+        for e in failed:                    # nothing else is running in this buffer now
+            if e in need:
+                out.append(self.io.submit(self.owner[b], e, b * self.E + e, "demand").result())
+        self.futs[b] = {}
+        self._to(b, "ready")
+        return out
+
+    def use(self, b: int) -> dict:
+        """role -> [E, ...] weights of the layer, as views of the buffer (no copy)."""
+        self._to(b, "in_use")
+        lo = b * self.E
+        return {r: self.pool.tensor(r)[lo : lo + self.E] for r in self.pool.roles}
+
+    def release(self, b: int) -> None:
+        """Only after the GPU finished every kernel that reads the buffer."""
+        self._to(b, "free")
+        self.owner[b] = None
+
+    def reset(self) -> None:
+        """Make both buffers free, whatever happened. The caller has synchronized the GPU."""
+        for b in (0, 1):
+            for f in self.futs[b].values():
+                self.io.cancel(f)
+            for f in self.futs[b].values():
+                if not f.cancelled():
+                    f.exception()           # waits; an error no longer matters
+            self.futs[b] = {}
+            if self.state[b] != "free":
+                self.release(b)
+        self.src.resident = {}
+
+    def close(self) -> None:
+        self.reset()
+        self.io.close()
+
+
+def busy_ns(results) -> int:
+    """Length of the union of the reads' [start, end] intervals."""
+    total, hi = 0, 0
+    for s, e in sorted((r.start_ns, r.end_ns) for r in results if r.nbytes):
+        total += max(0, e - max(s, hi))
+        hi = max(hi, e)
+    return total
+
+
+class LayerMajorPrefill:
+    def __init__(self, rt, *, hot: np.ndarray | None = None, ahead_min_tokens: int = 129):
+        """hot: [n_moe, E] popularity counts ordering the read-ahead (None: expert-number order).
+        ahead_min_tokens: shorter prompts use too few experts per layer to read ahead blindly."""
+        self.rt = rt
+        self.stage = StageBuffers(rt.store, rt.pool.host, workers=rt.io.workers)
+        L, E = len(rt.moe), rt.E
+        hot = np.zeros((L, E)) if hot is None else np.asarray(hot)
+        if hot.shape != (L, E):
+            raise ValueError(f"hot must have shape {(L, E)}, not {hot.shape}")
+        self.order = np.argsort(-hot, axis=1, kind="stable")
+        self.ahead_min_tokens = ahead_min_tokens
+
+    def reset(self) -> None:
+        self.stage.reset()
+
+    def close(self) -> None:
+        self.stage.close()
+
+    def run(self, lm, prompt_ids: list[int], kv: list, chunk: int, rec=None) -> mx.array:
+        """Final-norm hidden states of the last chunk, like lm.model(last_chunk, cache=kv) after all others."""
+        from mlx_vlm.models.base import create_attention_mask
+
+        rt, stage, model = self.rt, self.stage, lm.model
+        st = rt.stats
+        ph = st.per_phase.setdefault("prefill", {"calls": 0, "experts": 0, "reads": 0, "sync_ns": 0, "io_wait_ns": 0,
+                                                 "prefetch_wait_ns": 0})
+        cst = rt.cache.stats["prefill"]
+        stage.src.resident = {k: slot for k, (_, slot) in rt.cache.where.items() if k not in rt.cache.inflight}
+        ahead = len(prompt_ids) >= self.ahead_min_tokens
+        starts = list(range(0, len(prompt_ids), chunk))
+        xs = [model.embed_tokens(mx.array([prompt_ids[s : s + chunk]])) for s in starts]
+        C, n_layers = len(xs), len(model.layers)
+        routes: list[dict] = [{} for _ in xs]         # per chunk, for the recorder
+        results = []
+        b, used = 0, None                             # buffer of the next MoE layer / buffer the GPU may still read
+        if ahead:
+            stage.begin(b, rt.moe[0], self.order[0])
+
+        for i, layer in enumerate(model.layers):
+            pos = rt.pos.get(i)
+            idx = []
+            for c in range(C):
+                mask = create_attention_mask(xs[c], kv[i], window_size=layer.self_attn.window_size)
+                xs[c] = xs[c] + layer.self_attn(layer.input_layernorm(xs[c]), mask, kv[i])
+                if pos is None:
+                    xs[c] = xs[c] + layer.mlp(layer.post_attention_layernorm(xs[c]))
+                    mx.async_eval(xs[c], kv[i].state)
+                else:
+                    r = layer.mlp.route(layer.post_attention_layernorm(xs[c]))
+                    idx.append(r)
+                    mx.async_eval(xs[c], *r, kv[i].state)
+            if pos is None:
+                continue
+
+            t0 = time.perf_counter_ns()
+            ids = [np.array(r[0]) for r in idx]       # sync: every kernel of the previous layers is finished
+            t1 = time.perf_counter_ns()
+            if used is not None:
+                stage.release(used)
+                used = None
+            rt.note_prompt_routes(pos, ids[-1])
+            if rec is not None:
+                for c in range(C):
+                    routes[c][i] = idx[c]
+            # Only the last chunk's output leaves the last layer, so only it needs that layer's experts.
+            todo = range(C) if i < n_layers - 1 else (C - 1,)
+            need = np.unique(np.concatenate([ids[c].reshape(-1) for c in todo]))
+
+            if stage.state[b] == "free":
+                stage.begin(b, i)
+            was_ready = stage.require(b, need)
+            if ahead and pos + 1 < len(rt.moe):
+                stage.begin(1 - b, rt.moe[pos + 1], self.order[pos + 1])
+            t2 = time.perf_counter_ns()
+            res = stage.finish(b, need)
+            t3 = time.perf_counter_ns()
+
+            needed = set(need.tolist())
+            from_ram = sum(1 for e in needed if i * rt.E + e in stage.src.resident)
+            results += res
+            read = sum(r.nbytes for r in res)
+            reads = len(needed) - from_ram
+            st.calls += 1
+            st.experts_requested += len(needed)
+            st.demand_reads += reads
+            st.bytes_read += read
+            st.stage_wasted_bytes += sum(r.nbytes for r in res if r.expert not in needed)
+            st.stage_layers += 1
+            st.stage_layers_waited += not was_ready
+            st.sync_ns += t1 - t0
+            st.io_wait_ns += t3 - t2
+            ph["calls"] += 1
+            ph["experts"] += len(needed)
+            ph["reads"] += reads
+            ph["sync_ns"] += t1 - t0
+            ph["io_wait_ns"] += t3 - t2
+            cst.accesses += len(needed)
+            cst.hits += from_ram
+            cst.misses += reads
+            if rt.read_log is not None:
+                rt.read_log.extend(res)
+            if rt.events is not None:
+                rt.events.append((t0, -1, "call", i * rt.E, "prefill", t1, t3, len(needed), reads, 0))
+
+            w = stage.use(b)
+            for c in todo:
+                m = layer.mlp
+                x = layer.post_attention_layernorm(xs[c])
+                routed = rt.apply(m.switch_mlp, w, x, idx[c][0])
+                # the rest of upstream SparseMoeBlock.__call__
+                out = (routed.astype(mx.float32) * idx[c][1][..., None]).sum(axis=-2).astype(x.dtype)
+                if m.shared_expert is not None:
+                    out = out + m.shared_expert(x)
+                xs[c] = xs[c] + out
+                mx.async_eval(xs[c])
+            used, b = b, 1 - b
+
+        h = model.norm(xs[-1])
+        mx.eval(h, [c.state for c in kv])
+        if used is not None:
+            stage.release(used)
+        st.stage_busy_ns += busy_ns(results)
+        if rec is not None:
+            for s, r in zip(starts, routes):
+                rec.add_step(r, "prefill", s)
+            rec.discard_pending()
+        return h

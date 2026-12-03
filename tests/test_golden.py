@@ -93,6 +93,9 @@ CACHED = {
     "6gb-separate-tinylfu-packed": dict(budget_gb=6.0, policy="tinylfu", phase_mode="separate", packed=True, prefetch=None),
     "4gb-separate-lru-prefetch-packed": dict(budget_gb=4.0, policy="lru", phase_mode="separate", packed=True,
                                              prefetch="combined"),
+    # S3.1 / S3.10: layer-major prefill, double-buffered reads, read-ahead for every prompt length
+    "3gb-layer-major-prefill-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch=None,
+                                           prefill_order="layer", prefill_ahead_min_tokens=0),
 }
 
 
@@ -113,6 +116,10 @@ def cached_engine(request, real_spec, real_manifest):
         kw["store"] = PackedStore(d, ckpt_path=real_spec.path, nocache=True)
     if c["prefetch"]:
         kw["predictor"], _ = trained_predictor(CONFIG, c["prefetch"], real_spec)
+    if c.get("prefill_order") == "layer":
+        from benchmarks.run import prefill_popularity
+
+        kw |= dict(prefill_order="layer", prefill_ahead_min_tokens=c["prefill_ahead_min_tokens"], prefill_hot=prefill_popularity(CONFIG))
     cfg = CacheConfig(int(c["budget_gb"] * 1e9 // nb), 256, policy=c["policy"], phase_mode=c["phase_mode"],
                       prefetch_slots=16 if c["prefetch"] else 0)
     # nocache: reading through the OS file cache grows it by GBs next to a wired multi-GB pool (H2.1 saw swap grow here)

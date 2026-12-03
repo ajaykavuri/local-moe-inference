@@ -1,6 +1,6 @@
 # Sprint Plan — Memory-Efficient Local MoE Inference on Apple Silicon
 
-Source spec: `02_moe_local_inference_system.md`. Primary model: **Recursive Flint**, checkpoint [`mlx-community/flint-mixed-3-4bit`](https://huggingface.co/mlx-community/flint-mixed-3-4bit) @ `b1c305855ae7c3464813815be4dbd544b22c36aa` (MLX, mixed 3/4-bit, 17.8 GB on disk, in `~/.cache/huggingface/hub`). Nemotron 3 Nano is the cross-architecture target in Sprint 3 (hybrid Mamba-2/MoE/attention); it is downloaded at the start of Sprint 3 after a disk-space check. **Qwen3.6-35B-A3B (spec §3.1) is out of scope:** there is no Qwen adapter or benchmark, and `adapters/qwen_baseline/` from §15.2 is not created.
+Source spec: `02_moe_local_inference_system.md`. Primary model: **Recursive Flint**, checkpoint [`mlx-community/flint-mixed-3-4bit`](https://huggingface.co/mlx-community/flint-mixed-3-4bit) @ `b1c305855ae7c3464813815be4dbd544b22c36aa` (MLX, mixed 3/4-bit, 17.8 GB on disk, in `~/.cache/huggingface/hub`). Nemotron 3 Nano is the cross-architecture target in Sprint 5 (hybrid Mamba-2/MoE/attention); it is downloaded at the start of Sprint 5 after a disk-space check. **Qwen3.6-35B-A3B (spec §3.1) is out of scope:** there is no Qwen adapter or benchmark, and `adapters/qwen_baseline/` from §15.2 is not created.
 
 **Target hardware:** MacBook Pro, M4 Pro, **24 GB unified memory**, 512 GB SSD. By default macOS lets the GPU wire only about 75% of RAM (~18 GB). For **all-resident runs only**, the user raises that limit with `sudo sysctl iogpu.wired_limit_mb=20480`. The setting resets on reboot, and the run manifest records the value in effect. At 20 GB wired, only about 4 GB remains for macOS, so all-resident runs require every other app closed. Offloaded runs use the default limit, because demonstrating that they don't need the raised limit is the point of the project.
 
@@ -21,7 +21,7 @@ Full-model correctness never needs the whole model resident **at test time**. Th
 
 | Tier | What | Model | RAM | When | pytest marker |
 |---|---|---|---|---|---|
-| **T1 Synthetic** | All logic: manifest (built from synthetic safetensors shards with the same stacked-expert layout), in-place store, cache policies, pinning, dedup, prefetch fallback, prefill/decode separation, buffer lifecycle, fault injection, bit-exact offloaded-vs-resident equality | Seeded random-weight models built by the real adapters from scaled configs: `flint-tiny` (e.g. 6 layers: 1 dense + 5 MoE, 16 experts, top-2, shared expert, SWA + full attention, hidden 256) and, in Sprint 3, `nemotron-tiny` (Mamba-2 + MoE + attention, scaled-down expert count) | < 1 GB | Every commit; must run in < 2 min | `synthetic` |
+| **T1 Synthetic** | All logic: manifest (built from synthetic safetensors shards with the same stacked-expert layout), in-place store, cache policies, pinning, dedup, prefetch fallback, prefill/decode separation, buffer lifecycle, fault injection, bit-exact offloaded-vs-resident equality | Seeded random-weight models built by the real adapters from scaled configs: `flint-tiny` (e.g. 6 layers: 1 dense + 5 MoE, 16 experts, top-2, shared expert, SWA + full attention, hidden 256) and, in Sprint 5, `nemotron-tiny` (Mamba-2 + MoE + attention, scaled-down expert count) | < 1 GB | Every commit; must run in < 2 min | `synthetic` |
 | **T2 Layer slice** | Real-checkpoint integration: tensor names, quantization metadata, offsets, per-layer numerics. Load embeddings + dense layers + a window of ≤ 4 MoE layers, feed recorded hidden states, and assert that offloaded output equals resident output **and** equals the upstream reference module (mlx-lm / transformers implementation of the same layer). Loop windows to cover all MoE layers. | Real checkpoint, partial | ≤ ~6 GB | Any time; light enough to run without closing apps | `layer_slice` |
 | **T3 Golden** | End-to-end correctness. Offloaded runs are compared against committed golden files: router selections per (token, layer), greedy tokens, top-k logits per step for the fixed prompt suite | Real checkpoint, offloaded at a small cache budget | Engine budget (≤ ~8 GB) | Heavy session (G5) | `golden` |
 | **T4 Benchmark** | TTFT/TPOT/memory/swap/I-O numbers for reports. Plugged in, other apps closed, fixed config, run manifest recorded; background-load script only where the experiment requires it | Real checkpoint | Per experiment | Heavy session (G5) | not pytest: `benchmarks/run.py` |
@@ -112,11 +112,21 @@ The upstream mlx-lm cross-check for Flint is therefore required, not optional.
 
 ---
 
-## Sprint 3 — Overlap, Advanced Prediction, KV/State Compression, Adaptive Budget, Nemotron
+## Sprint 3 — Long Prompts, Overlap, KV Compression, Adaptive Budget, Advanced Prediction
 
-**Spec coverage:** §5.5, §9.2, §9.5, §10.1–10.3, §11, §3.3, §17, §16 Phases 6–10. Experiments **E10–E15**, plus the cross-architecture re-run.
+**Spec coverage:** §5.5, §9.2, §9.5, §10.1–10.3, §11, §16 Phases 6–9. Experiments **E10–E15**.
 
-**Goal:** Hide the I/O that remains, compare against an activation-based predictor, compress attention state separately, keep the system stable under real memory pressure, and test whether the design generalizes to Nemotron's hybrid Mamba/MoE/attention stack.
+**Goal:** Hide the I/O that remains, compare against an activation-based predictor, compress attention state separately, and keep the system stable under real memory pressure. This settles the engine that Sprint 4 has to beat.
+
+**Order of work** (reordered 2026-12-03, before starting; item numbers are unchanged):
+1. Layer-major prefill (item 8) with double buffering (item 1). Almost every expert of a layer is used by a long prompt, so reading ahead needs no guessing.
+2. The 32k case (item 7) and KV compression (item 3).
+3. Adaptive memory budget (items 4 and 5).
+4. Activation-aware predictor (item 2), **offline accuracy first**. It is built into the engine only if it clearly beats the n-gram tables offline, because with the GPU kept warm even combined prefetch is 4–5 ms per token *slower* than none.
+
+**Double buffering in decode is conditional.** Reading layer *l+1* early in decode means predicting its experts, which is the prefetch problem again. It is extended to decode only if item 2 passes its offline gate. Otherwise S3.2 reports prefill overlap and states why decode was left out.
+
+Nemotron and the final summary moved to Sprint 5, after the Sprint 4 experiments: they say nothing about drafting on Flint, and they are the safest thing to cut if time runs short.
 
 ### Work items
 1. Double buffering with explicit buffer states (free → reading → ready → in-use → reusable) and ownership tracking. Overlap layer *l* compute with layer *l+1* reads.
@@ -124,21 +134,18 @@ The upstream mlx-lm cross-check for Flint is therefore required, not optional.
 3. KV cache: BF16 baseline, int8, 4-bit group-wise, and a TurboQuant-style configuration (≈3–4 effective bits). Each is configured per layer type (SWA vs. full attention), with key and value configs recorded separately.
 4. Adaptive memory manager: polls memory pressure and available memory, uses category reserves (§5.5), resizes the cache safely (never evicting pinned experts), and logs every budget decision.
 5. Memory-pressure workload: a scripted background allocator that ramps external memory use up and down during generation.
-6. Nemotron 3 Nano adapter, with all values from the checkpoint config: 23 MoE / 23 Mamba-2 / 6 attention layers, 128 experts, top-k, shared-expert structure, and Mamba recurrent/conv state as its own memory category.
+6. *(Nemotron adapter: moved to Sprint 5.)*
 7. **32k-token long-context case.** A long-context workload with a ~32k-token prompt (a synthetic document built like the suite's `long_context` requests, with a retrieval question whose answer sits at a known depth) followed by decode, plus a two-turn session that continues from it. Flint's KV grows ~28 KiB/token (14 full-attention layers × 4 KV heads × 128 dims × K+V in BF16; the 35 sliding-window layers are capped at 513 tokens, ~37 MB), so ~0.95 GB at 32k: the point where KV starts competing with the expert cache.
 8. **Layer-major prefill.** Run every prefill chunk through layer *l* before any chunk enters layer *l+1*, keeping the prompt's hidden states (4 KB/token, ~128 MB at 32k) between layers. Each layer's experts are then read once per prompt instead of once per 512-token chunk (a chunk touches ~194 of 256 experts per layer; a long prompt ~224), so prefill reads drop from ~76% of the routed weights per chunk to ≤ 16.6 GB per prompt. While layer *l* computes, layer *l+1*'s packed file is read sequentially into the staging ring. Each (layer, chunk) step runs the same ops on the same inputs as chunk-major prefill, so outputs must stay bit-identical.
 
 ### Postconditions
 - [ ] **S3.1** With double buffering on, `pytest -m synthetic`, `pytest -m golden`, and `pytest tests/io` pass. A buffer-lifecycle test on `flint-tiny` asserts that no buffer moves from in-use to reading while a kernel references it (checked by instrumented state-transition logs over ≥ 10k randomized layer steps).
-- [ ] **S3.2** `reports/sprint3_overlap.md` (E12) reports the fraction of read time hidden by compute, buffer wait time, deadline misses, wasted bytes, peak staging memory, and TPOT vs. the Sprint 2 best configuration (≥ 5 repeats, p50/p95), with a per-layer timeline plot for at least one request.
-- [ ] **S3.3** `reports/sprint3_predictors.md` (E10/E11) compares P6 and P7 against the best n-gram predictor on the same held-out split: Recall@M, Precision@M, predictor latency per (token, layer), **end-to-end TPOT**, and predictor memory. It ends with a stated choice of predictor for each model.
+- [ ] **S3.2** `reports/sprint3_overlap.md` (E12) reports the fraction of read time hidden by compute, buffer wait time, deadline misses, wasted bytes, peak staging memory, and TTFT (plus TPOT, if overlap is extended to decode) vs. the Sprint 2 best configuration (≥ 5 repeats, p50/p95), with a per-layer timeline plot for at least one request.
+- [ ] **S3.3** `reports/sprint3_predictors.md` (E10/E11) compares P6 and P7 against the best n-gram predictor on the same held-out split: Recall@M, Precision@M, predictor latency per (token, layer), and predictor memory. **Gate:** build it into the engine and report **end-to-end TPOT** only if its Recall@8 beats the best n-gram tier with a 95% bootstrap CI above zero *and* its predicted saving, at its measured latency, exceeds prefetch's measured 4–5 ms cost with the GPU kept warm. It ends with a stated choice of predictor.
 - [ ] **S3.4** `reports/sprint3_kv.md` (E13/E14) is run **independently of expert offloading** first, then stacked. For each KV config it reports measured bytes/scalar including metadata, peak KV memory at ≥ 3 context lengths (one ≥ 16k tokens), attention/decode latency, and quality: perplexity on a fixed public set, plus a long-context retrieval test, plus greedy agreement against BF16. Every config whose quality drop exceeds the threshold set in `configs/tolerances.yaml` is marked rejected.
 - [ ] **S3.5** `reports/sprint3_adaptive.md` (E15) runs the memory-pressure workload with the fixed best budget and with the adaptive budget. The adaptive run shows **swap growth ≤ 64 MB** and no `INVALID_SWAP` rows, and its budget-decision log is committed. Fixed vs. adaptive TPOT and stall time are reported, and correctness tests pass during the resizes.
-- [ ] **S3.6** For Nemotron, `python -m adapters.nemotron3_nano.inspect` derives the layer map from the checkpoint, and a test asserts the counts. `nemotron-tiny` passes `pytest -m synthetic` (including Mamba-state carry across prefill chunks), and Nemotron layer slices pass `pytest -m layer_slice`. Golden files are generated (layer-streaming reference, plus an end-to-end upstream mlx-lm cross-check if the checkpoint fits in 24 GB with zero swap; the report says whether it did), and `pytest -m golden` passes on ≥ 20 prompts. The memory report lists Mamba state separately from KV.
-- [ ] **S3.7** `reports/sprint3_cross_arch.md` re-runs the trace analysis (S1.8), the cache comparison (S2.3 subset), and the prefetch comparison (S2.7 subset) on Nemotron, and states which components transferred and which are model-specific.
 - [ ] **S3.10** Layer-major prefill: `pytest -m synthetic` and `pytest -m golden` pass with it enabled (bit-identical router selections and greedy tokens), and `reports/sprint3_long_context.md` compares it with chunk-major prefill on the benchmark set's long prompt and the 32k case: TTFT, prefill SSD bytes, peak staging memory, and the fraction of read time hidden behind compute.
 - [ ] **S3.9** `reports/sprint3_long_context.md` runs the 32k case with the Sprint 2 best cache configuration, under BF16 KV and the best accepted S3.4 KV config, with and without the adaptive budget (E15). It reports TTFT, TPOT p50/p95, SSD bytes read in prefill and in decode, peak footprint split into KV / resident experts / non-expert weights / runtime (measured, §5.1), swap growth (must be ≤ 64 MB; no `INVALID_SWAP`), the retrieval answer, and greedy agreement over the first 128 generated tokens against a layer-streaming (E0-ref) reference of the same prompt.
-- [ ] **S3.8** `reports/final_summary.md` contains the E0–E15 results table for Flint (and the applicable subset for Nemotron). Each row links to its config and raw data, and the summary answers the §18 research question directly, including negative results.
 
 ---
 
@@ -174,6 +181,24 @@ The upstream mlx-lm cross-check for Flint is therefore required, not optional.
 
 ---
 
+## Sprint 5 — Nemotron and Final Summary
+
+**Spec coverage:** §3.3, §17, §18. Moved out of Sprint 3 on 2026-12-03.
+
+**Goal:** Test whether the design generalizes to Nemotron's hybrid Mamba/MoE/attention stack, then answer the research question.
+
+### Work items
+1. Nemotron 3 Nano adapter, with all values from the checkpoint config: 23 MoE / 23 Mamba-2 / 6 attention layers, 128 experts, top-k, shared-expert structure, and Mamba recurrent/conv state as its own memory category.
+2. Cross-architecture re-run of the trace analysis, cache comparison and prefetch comparison.
+3. Final summary. If Nemotron is cut, the summary covers Flint only and says so.
+
+### Postconditions
+- [ ] **S5.1** For Nemotron, `python -m adapters.nemotron3_nano.inspect` derives the layer map from the checkpoint, and a test asserts the counts. `nemotron-tiny` passes `pytest -m synthetic` (including Mamba-state carry across prefill chunks), and Nemotron layer slices pass `pytest -m layer_slice`. Golden files are generated (layer-streaming reference, plus an end-to-end upstream mlx-lm cross-check if the checkpoint fits in 24 GB with zero swap; the report says whether it did), and `pytest -m golden` passes on ≥ 20 prompts. The memory report lists Mamba state separately from KV.
+- [ ] **S5.2** `reports/sprint5_cross_arch.md` re-runs the trace analysis (S1.8), the cache comparison (S2.3 subset), and the prefetch comparison (S2.7 subset) on Nemotron, and states which components transferred and which are model-specific.
+- [ ] **S5.3** `reports/final_summary.md` contains the E0–E15 results table for Flint (and the applicable subset for Nemotron). Each row links to its config and raw data, and the summary answers the §18 research question directly, including negative results.
+
+---
+
 ## Expected heavy sessions (G5)
 
 Claude notifies the user before each one.
@@ -186,7 +211,7 @@ Claude notifies the user before each one.
 | 2 | H2.2 | E6–E9 prefetch benchmarks |
 | 3 | H3.1 | Golden regression with double buffering, plus E10–E14 benchmarks (KV runs included), plus the 32k long-context case (S3.9) |
 | 3 | H3.2 | E15 memory-pressure runs |
-| 3 | H3.3 | Nemotron golden generation, traces, and cross-arch benchmarks |
+| 5 | H5.1 | Nemotron golden generation, traces, and cross-arch benchmarks |
 
 ## Dependency notes
 - Sprint 2 prediction work (items 7–11) depends on the **S1.8 go/no-go**. If temporal or spatial signal is absent, drop that predictor tier and say so in S2.5 rather than building it anyway.
