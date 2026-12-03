@@ -165,9 +165,11 @@ def busy_ns(results) -> int:
 
 
 class LayerMajorPrefill:
-    def __init__(self, rt, *, hot: np.ndarray | None = None, ahead_min_tokens: int = 129):
+    def __init__(self, rt, *, hot: np.ndarray | None = None, ahead_min_tokens: int = 129, max_queued: int = 2):
         """hot: [n_moe, E] popularity counts ordering the read-ahead (None: expert-number order).
-        ahead_min_tokens: shorter prompts use too few experts per layer to read ahead blindly."""
+        ahead_min_tokens: shorter prompts use too few experts per layer to read ahead blindly.
+        max_queued: chunks handed to the GPU ahead of the one it is working on. Each queued chunk holds its working
+        memory (attention over a long context, expert outputs); without a limit that piles up on long prompts."""
         self.rt = rt
         self.stage = StageBuffers(rt.store, rt.pool.host, workers=rt.io.workers)
         L, E = len(rt.moe), rt.E
@@ -176,6 +178,7 @@ class LayerMajorPrefill:
             raise ValueError(f"hot must have shape {(L, E)}, not {hot.shape}")
         self.order = np.argsort(-hot, axis=1, kind="stable")
         self.ahead_min_tokens = ahead_min_tokens
+        self.max_queued = max_queued
 
     def reset(self) -> None:
         self.stage.reset()
@@ -183,8 +186,9 @@ class LayerMajorPrefill:
     def close(self) -> None:
         self.stage.close()
 
-    def run(self, lm, prompt_ids: list[int], kv: list, chunk: int, rec=None) -> mx.array:
-        """Final-norm hidden states of the last chunk, like lm.model(last_chunk, cache=kv) after all others."""
+    def run(self, lm, prompt_ids: list[int], kv: list, chunk: int, rec=None, start: int = 0) -> mx.array:
+        """Final-norm hidden states of the last chunk, like lm.model(last_chunk, cache=kv) after all others.
+        start: tokens already in `kv` (a continued conversation); only labels the recorded positions."""
         from mlx_vlm.models.base import create_attention_mask
 
         rt, stage, model = self.rt, self.stage, lm.model
@@ -216,6 +220,8 @@ class LayerMajorPrefill:
                     r = layer.mlp.route(layer.post_attention_layernorm(xs[c]))
                     idx.append(r)
                     mx.async_eval(xs[c], *r, kv[i].state)
+                if c >= self.max_queued:
+                    mx.eval(xs[c - self.max_queued])
             if pos is None:
                 continue
 
@@ -280,6 +286,8 @@ class LayerMajorPrefill:
                     out = out + m.shared_expert(x)
                 xs[c] = xs[c] + out
                 mx.async_eval(xs[c])
+                if c >= self.max_queued and c - self.max_queued in todo:
+                    mx.eval(xs[c - self.max_queued])
             used, b = b, 1 - b
 
         h = model.norm(xs[-1])
@@ -289,6 +297,6 @@ class LayerMajorPrefill:
         st.stage_busy_ns += busy_ns(results)
         if rec is not None:
             for s, r in zip(starts, routes):
-                rec.add_step(r, "prefill", s)
+                rec.add_step(r, "prefill", start + s)
             rec.discard_pending()
         return h

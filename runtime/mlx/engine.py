@@ -47,17 +47,20 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
                  mlx_cache_limit: int | None = DEFAULT_MLX_CACHE_LIMIT, cache_cfg=None, predictor=None,
                  prefetch_m: int = 8, io_workers: int = 16, store=None, record_events: bool = False,
                  overlap: bool = True, prefetch_min_score: float = 0.0, wait_mode: str = "auto",
-                 prefill_order: str = "chunk", prefill_hot=None, prefill_ahead_min_tokens: int | None = None) -> Engine:
+                 prefill_order: str | None = None, prefill_hot=None, prefill_ahead_min_tokens: int | None = None) -> Engine:
     """mlx_cache_limit: cap on MLX's freed-buffer cache in offload modes. Slot tensors have a
     different size on nearly every call, so uncapped the allocator cache grows ~0.25 GB per MoE
     layer during prefill (measured: 8 GiB by layer 28 of one 512-token chunk); 512 MiB keeps a
     512-token prefill at ~2.3 GiB footprint.
-    prefill_order ("cached" mode): "chunk" = each chunk through all layers; "layer" = all chunks through
-    each layer, with two whole-layer staging buffers (runtime/mlx/prefill.py). Same outputs."""
+    prefill_order: "layer" (default in "cached" mode) = all chunks through each layer, with two whole-layer
+    staging buffers (runtime/mlx/prefill.py), and prompts never change the decode cache, whatever
+    cache_cfg.phase_mode says; "chunk" = each chunk through all layers. Same outputs."""
     from mlx_vlm.utils import load_model
 
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}")
+    if prefill_order is None:
+        prefill_order = "layer" if mode == "cached" else "chunk"
     if prefill_order not in ("chunk", "layer") or (prefill_order == "layer" and mode != "cached"):
         raise ValueError("prefill_order must be 'chunk', or 'layer' in cached mode")
     if mlx_cache_limit is not None:
@@ -171,6 +174,7 @@ class GenResult:
     hit_eos: bool
     kv_bytes: int = 0               # attention KV cache bytes at the end of generation
     decode_t_ns: list = field(default_factory=list)  # perf_counter_ns at the end of each decode step
+    kv: list | None = None          # with keep_kv: the attention caches, to continue the conversation
 
     @property
     def tpot_s(self) -> float:
@@ -183,14 +187,17 @@ def _logits_last(lm, h) -> mx.array:
 
 
 def generate(eng: Engine, prompt_ids: list[int], max_new_tokens: int, *, prefill_chunk: int = 512,
-             topk: int = 8, stop_on_eos: bool = False, record_routes: bool = True) -> GenResult:
-    """Greedy generation. The route hook (if any) is always removed again, even on exceptions or a
+             topk: int = 8, stop_on_eos: bool = False, record_routes: bool = True, kv: list | None = None,
+             keep_kv: bool = False) -> GenResult:
+    """Greedy generation. To continue a conversation, pass the previous result's `kv` (from keep_kv=True) and only
+    the NEW tokens; the last generated token was never fed to the model, so it is the first of them. `kv` is
+    updated in place. The route hook (if any) is always removed again, even on exceptions or a
     MemWatch interrupt, so engines can be reused across requests without accumulating wrappers."""
     rec = RouteRecorder(eng.spec.moe_layers).install(eng.lm) if record_routes else None
     if eng.runtime is not None:
         eng.runtime.on_request_start()
     try:
-        return _generate(eng, rec, prompt_ids, max_new_tokens, prefill_chunk, topk, stop_on_eos)
+        return _generate(eng, rec, prompt_ids, max_new_tokens, prefill_chunk, topk, stop_on_eos, kv, keep_kv)
     finally:
         if eng.runtime is not None:
             mx.synchronize()            # no kernel may still read a slot before pins are dropped
@@ -201,9 +208,10 @@ def generate(eng: Engine, prompt_ids: list[int], max_new_tokens: int, *, prefill
             rec.uninstall()
 
 
-def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk, stop_on_eos) -> GenResult:
+def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk, stop_on_eos, kv=None, keep_kv=False) -> GenResult:
     lm = eng.lm
-    cache = lm.make_cache()
+    cache = lm.make_cache() if kv is None else kv
+    start = int(cache[0].offset)        # tokens already in the conversation
     eos = set(eng.spec.config.get("eos_token_id") or [])
     eos = eos if isinstance(eos, set) else {eos}
 
@@ -227,7 +235,7 @@ def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk,
     h = None
     if eng.prefiller is not None:
         eng.phase["phase"] = "prefill"
-        h = eng.prefiller.run(lm, list(prompt_ids), cache, prefill_chunk, rec)
+        h = eng.prefiller.run(lm, list(prompt_ids), cache, prefill_chunk, rec, start=start)
         logits = _logits_last(lm, h)
         mx.eval(logits)
         n_chunks = -(-len(prompt_ids) // prefill_chunk)
@@ -239,13 +247,13 @@ def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk,
         logits = _logits_last(lm, h) if last else None
         mx.eval([c.state for c in cache] + ([logits] if last else [h]))
         if rec:
-            rec.flush("prefill", s)
+            rec.flush("prefill", start + s)
         n_chunks += 1
     tok = emit(logits)
     ttft = time.perf_counter() - t0
     hit_eos = tok in eos
 
-    pos = len(prompt_ids)
+    pos = start + len(prompt_ids)
     for _ in range(max_new_tokens - 1):
         if stop_on_eos and hit_eos:
             break
@@ -263,8 +271,8 @@ def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk,
         pos += 1
 
     routes = {ph: rec.stacked(ph) for ph in ("prefill", "decode")} if rec else {}
-    kv = sum(a.nbytes for c in cache for a in (c.state if isinstance(c.state, (list, tuple)) else [c.state])
+    kv_bytes = sum(a.nbytes for c in cache for a in (c.state if isinstance(c.state, (list, tuple)) else [c.state])
              if a is not None)
     return GenResult(prompt_ids=list(prompt_ids), tokens=toks, topk_ids=np.stack(tk_ids), topk_logits=np.stack(tk_vals),
                      routes=routes, ttft_s=ttft, decode_step_s=steps, prefill_chunks=n_chunks, hit_eos=hit_eos,
-                     kv_bytes=int(kv), decode_t_ns=t_ns)
+                     kv_bytes=int(kv_bytes), decode_t_ns=t_ns, kv=cache if keep_kv else None)

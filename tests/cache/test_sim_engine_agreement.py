@@ -19,7 +19,7 @@ pytestmark = pytest.mark.synthetic
     CacheConfig(25, 16, policy="2q", allocation="per_layer", phase_mode="separate"),
 ], ids=["lru-shared", "tinylfu-separate", "2q-perlayer"])
 def test_simulator_matches_engine_exactly(tiny_spec, tiny_manifest, cfg):
-    e = build_engine(tiny_spec, "cached", tiny_manifest, cache_cfg=cfg)
+    e = build_engine(tiny_spec, "cached", tiny_manifest, cache_cfg=cfg, prefill_order="chunk")
     traces, order = {}, []
     for i, p in enumerate(PROMPTS[:12]):
         g = generate(e, p, NEW_TOKENS, prefill_chunk=CHUNK)

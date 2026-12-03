@@ -33,7 +33,7 @@ def run():
     C = "configs/flint.yaml"; spec = spec_from_config(C); man = json.loads(manifest_path_from_config(C).read_text()); gd = golden_dir(C)
     kw = json.load(open("configs/cache_tuned.json"))["budgets"][BUDGET]["tinylfu"]["policy_kw"]
     G = [load_golden(gd / f"{r}.npz") for r in ("general_qa-008", "coding-001", "math-000")]
-    eng = build_engine(spec, "cached", man, store=PackedStore(default_out(C), ckpt_path=spec.path, nocache=True),
+    eng = build_engine(spec, "cached",man,prefill_order="chunk", store=PackedStore(default_out(C), ckpt_path=spec.path, nocache=True),
                        cache_cfg=CacheConfig(int(float(BUDGET) * 1e9 // spec.expert_nbytes(2)), 256, policy="tinylfu", policy_kw=kw, phase_mode="separate"))
 
     def one(g, n=128):

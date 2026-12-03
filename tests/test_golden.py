@@ -116,10 +116,11 @@ def cached_engine(request, real_spec, real_manifest):
         kw["store"] = PackedStore(d, ckpt_path=real_spec.path, nocache=True)
     if c["prefetch"]:
         kw["predictor"], _ = trained_predictor(CONFIG, c["prefetch"], real_spec)
-    if c.get("prefill_order") == "layer":
-        from benchmarks.run import prefill_popularity
+    kw["prefill_order"] = c.get("prefill_order", "chunk")     # the Sprint 2 configurations keep covering the chunk order
+    if kw["prefill_order"] == "layer":
+        from traces.popularity import prefill_popularity
 
-        kw |= dict(prefill_order="layer", prefill_ahead_min_tokens=c["prefill_ahead_min_tokens"], prefill_hot=prefill_popularity(CONFIG))
+        kw |= dict(prefill_ahead_min_tokens=c["prefill_ahead_min_tokens"], prefill_hot=prefill_popularity())
     cfg = CacheConfig(int(c["budget_gb"] * 1e9 // nb), 256, policy=c["policy"], phase_mode=c["phase_mode"],
                       prefetch_slots=16 if c["prefetch"] else 0)
     # nocache: reading through the OS file cache grows it by GBs next to a wired multi-GB pool (H2.1 saw swap grow here)

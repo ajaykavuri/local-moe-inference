@@ -62,8 +62,9 @@ def main() -> None:
                     help="warm: keep the GPU busy with throwaway kernels while decode waits for reads (faster, ~2.8x the energy); "
                     "auto: warm on AC power, block on battery, resolved per request and recorded in every row")
     ap.add_argument("--events", action="store_true", help="write the prefetch/cache event stream next to --out")
-    ap.add_argument("--prefill-order", choices=("chunk", "layer"), default="chunk",
-                    help="layer: all chunks through each layer, with two whole-layer staging buffers (0.7 GB)")
+    ap.add_argument("--prefill-order", choices=("chunk", "layer"),
+                    help="layer (default in cached mode): all chunks through each layer, with two whole-layer staging buffers "
+                    "(0.7 GB); chunk: each chunk through all layers (the only order of the other modes, and of Sprint 2)")
     ap.add_argument("--prefill-ahead-min-tokens", type=int, help="layer order: read ahead only for prompts at least this long")
     ap.add_argument("--prefill-chunk", type=int, help="override runtime.prefill_chunk")
     ap.add_argument("--split", default="test")
@@ -80,6 +81,8 @@ def main() -> None:
                     "(default 8 for offload modes, 21 for resident)")
     ap.add_argument("--max-swap-growth-gb", type=float, default=1.0, help="watchdog: abort if system swap grows more")
     a = ap.parse_args()
+    if a.prefill_order is None:
+        a.prefill_order = "layer" if a.mode == "cached" else "chunk"
     if a.max_footprint_gb is None:
         # offload-fill / cached hold up to budget_gb of experts on top of the ~2 GiB E1 working set
         # (cached also preallocates the ring + prefetch slots).
@@ -187,7 +190,9 @@ def cached_engine_kwargs(a, spec, manifest) -> dict:
           "overlap": not a.no_early_start, "wait_mode": a.wait_mode, "prefill_order": a.prefill_order,
           "prefill_ahead_min_tokens": a.prefill_ahead_min_tokens}
     if a.prefill_order == "layer":
-        kw["prefill_hot"] = prefill_popularity(a.config)
+        from traces.popularity import prefill_popularity
+
+        kw["prefill_hot"] = prefill_popularity()
     if a.prefetch != "none":
         if a.prefetch_min_score == "tuned":
             from common.sysinfo import REPO_ROOT
@@ -207,20 +212,6 @@ def cached_engine_kwargs(a, spec, manifest) -> dict:
     pd = kw.pop("predictor_desc", None)
     kw["predictor_desc"] = pd
     return kw
-
-
-def prefill_popularity(config) -> np.ndarray:
-    """[n_moe, E]: in how many TRAIN-split prompts each expert was selected; orders the prefill read-ahead."""
-    from cache.sim import load
-    from traces.collect import dataset_dir
-
-    ds = load(dataset_dir(config))
-    hot = np.zeros((len(ds.moe_layers), ds.num_experts))
-    for t in ds.traces.values():
-        if t.split == "train":
-            for i in range(len(ds.moe_layers)):
-                hot[i, np.unique(t.prefill[:, i])] += 1
-    return hot
 
 
 def tuned_policy_kw(policy: str, budget_gb: float) -> dict:

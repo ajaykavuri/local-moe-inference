@@ -28,6 +28,7 @@ def predictor(tiny_spec, refs):
 
 
 def _cached(tiny_spec, tiny_manifest, cfg, **kw):
+    kw.setdefault("prefill_order", "chunk")       # layer-major prefill has its own tests (test_layer_prefill.py)
     return build_engine(tiny_spec, "cached", tiny_manifest, cache_cfg=cfg, **kw)
 
 

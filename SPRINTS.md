@@ -209,7 +209,9 @@ Claude notifies the user before each one.
 | 1 | H1.2 | Trace collection (≥ 100 requests) plus E1/E0-max baseline benchmarks |
 | 2 | H2.1 | Golden regression with cache + prefetch, plus E2–E5 engine benchmarks |
 | 2 | H2.2 | E6–E9 prefetch benchmarks |
-| 3 | H3.1 | Golden regression with double buffering, plus E10–E14 benchmarks (KV runs included), plus the 32k long-context case (S3.9) |
+| 3 | H3.1a | Golden regression with layer-major prefill and TTFT against chunk-major (`scripts/h3_1_prefill.sh`, done 2026-12-03) |
+| 3 | H3.1b | The 32k case at BF16 KV, its layer-streaming reference, and the golden regression again (`scripts/h3_1_32k.sh`) |
+| 3 | H3.1c | KV compression benchmarks (S3.4), and the 32k case with the best accepted KV configuration |
 | 3 | H3.2 | E15 memory-pressure runs |
 | 5 | H5.1 | Nemotron golden generation, traces, and cross-arch benchmarks |
 
