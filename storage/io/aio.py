@@ -79,10 +79,12 @@ class IOPool:
         self.submitted[kind] += 1
         return fut
 
-    def read_now(self, items, kind: str = "demand") -> list[ReadResult]:
+    def read_now(self, items, kind: str = "demand", wait=None) -> list[ReadResult]:
         """Submit (layer, expert, slot) reads in parallel and wait for all of them. Re-raises the
         first read error after every read has finished (no read is left writing into a slot)."""
         futs = [self.submit(l, e, s, kind) for l, e, s in items]
+        if wait is not None:        # e.g. CacheRuntime.wait: keep the GPU busy until the reads land
+            wait(futs)
         out, err = [], None
         for f in futs:
             try:

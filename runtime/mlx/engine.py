@@ -45,7 +45,7 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
                  nocache: bool = True, budget_bytes: int = 0, verify: str = "auto",
                  mlx_cache_limit: int | None = DEFAULT_MLX_CACHE_LIMIT, cache_cfg=None, predictor=None,
                  prefetch_m: int = 8, io_workers: int = 16, store=None, record_events: bool = False,
-                 overlap: bool = True, prefetch_min_score: float = 0.0) -> Engine:
+                 overlap: bool = True, prefetch_min_score: float = 0.0, wait_mode: str = "block") -> Engine:
     """mlx_cache_limit: cap on MLX's freed-buffer cache in offload modes. Slot tensors have a
     different size on nearly every call, so uncapped the allocator cache grows ~0.25 GB per MoE
     layer during prefill (measured: 8 GiB by layer 28 of one 512-token chunk); 512 MiB keeps a
@@ -77,7 +77,7 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
                 raise ValueError("cached mode needs cache_cfg (cache.manager.CacheConfig)")
             eng.runtime = CacheRuntime(spec, eng.store, cache_cfg, eng.phase, predictor=predictor,
                                        prefetch_m=prefetch_m, io_workers=io_workers, record_events=record_events,
-                                       overlap=overlap, min_score=prefetch_min_score)
+                                       overlap=overlap, min_score=prefetch_min_score, wait_mode=wait_mode)
             quant = {p: spec.proj_quant(spec.moe_layers[0], p) for p in ("gate_proj", "up_proj", "down_proj")}
             for l in spec.moe_layers:
                 lm.model.layers[l].mlp.switch_mlp = CachedSwitchGLU(l, eng.runtime, spec.num_experts, cfg["hidden_size"],

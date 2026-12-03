@@ -123,3 +123,30 @@ def test_cached_engine_memory_flat_and_clean(tiny_spec, tiny_manifest, predictor
     io = e.runtime.io
     close_engine(e)
     assert io._closed
+
+
+@pytest.mark.parametrize("prefetch", [False, True])
+def test_warm_wait_is_bit_exact_and_decode_only(tiny_spec, tiny_manifest, refs, predictor, prefetch):
+    """Keeping the GPU busy while waiting for reads changes timing only, and never runs during prefill."""
+    cfg = CacheConfig(8, 16, policy="lru", phase_mode="separate", prefetch_slots=8 if prefetch else 0)
+    e = _cached(tiny_spec, tiny_manifest, cfg, predictor=predictor if prefetch else None, prefetch_m=4, wait_mode="warm")
+    rt, real, phases = e.runtime, e.runtime._warm, []
+
+    class Spy:
+        def __matmul__(self, other):
+            phases.append(rt.phase["phase"])
+            return real @ real
+
+    rt._warm = Spy()
+    read = e.store.read_into
+
+    def slow(*a, **k):                      # make every read slow enough that decode has to wait
+        import time
+        time.sleep(0.0005)
+        return read(*a, **k)
+
+    e.store.read_into = slow
+    for p, ref in zip(PROMPTS[:8], refs):
+        assert_same(generate(e, p, NEW_TOKENS, prefill_chunk=CHUNK), ref)
+    assert phases and set(phases) == {"decode"}
+    close_engine(e)

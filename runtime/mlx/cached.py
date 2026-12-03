@@ -36,6 +36,9 @@ _MX = {np.dtype(np.uint32): mx.uint32, np.dtype(np.uint16): mx.uint16, np.dtype(
        np.dtype(np.float16): mx.float16, np.dtype(np.float32): mx.float32}
 
 
+WAIT_MODES = ("block", "warm")     # how the main thread waits for reads; see CacheRuntime.wait
+
+
 class SlotPool:
     """role -> MLX array [n_slots, *per_expert_shape] (+ writable numpy views of the same memory)."""
 
@@ -86,7 +89,7 @@ class CacheRuntime:
 
     def __init__(self, spec, store, cfg: CacheConfig, phase_ref: dict, *, predictor=None, prefetch_m: int = 8,
                  io_workers: int = 16, record_events: bool = False, overlap: bool = True,
-                 min_score: float = 0.0):
+                 min_score: float = 0.0, wait_mode: str = "block"):
         from storage.io.aio import IOPool
 
         if prefetch_m > 0 and predictor is not None and cfg.prefetch_slots < prefetch_m:
@@ -111,6 +114,24 @@ class CacheRuntime:
         self.compact_threshold = 4 * self.E   # see module docstring
         self.overlap = overlap
         self.min_score = min_score
+        if wait_mode not in WAIT_MODES:
+            raise ValueError(f"wait_mode must be one of {WAIT_MODES}")
+        self.wait_mode = wait_mode
+        self._warm = mx.ones((256, 256), dtype=mx.float32)
+        mx.eval(self._warm)
+
+    # ------------------------------------------------------------------ waiting for reads
+    def wait(self, futs) -> None:
+        """Decode only: while reads are in flight, optionally keep the GPU busy with tiny throwaway kernels.
+
+        Sleeping through a read lets the chip power down, and the real GPU work that follows runs about twice as
+        slowly (reports/gpu_idle_slowdown.md). Bevy (arXiv:2611.04794, §5.1) reports the same GPU clock drop on an
+        Apple M6 and runs a dummy kernel in its baselines; the idea of keeping the GPU busy is theirs.
+        Only timing changes: no model value depends on the mode. Polling from the CPU instead (no kernels) was
+        tried and rejected: it made a 1,123-token prefill take 57-108 s, probably by starving the read threads."""
+        if self.wait_mode == "warm" and self.phase.get("phase") == "decode":
+            while not all(f.done() for f in futs):
+                mx.eval(self._warm @ self._warm)
 
     # ------------------------------------------------------------------ request lifecycle
     def _reset_routes(self):
@@ -239,6 +260,7 @@ class CacheRuntime:
                 fut = self.pending.get(k)
                 ok = False
                 if fut is not None:
+                    self.wait([fut])
                     try:
                         fut.result()
                         ok = not fut.cancelled()
@@ -252,7 +274,7 @@ class CacheRuntime:
             ph["prefetch_wait_ns"] += time.perf_counter_ns() - tw
         if reads:
             tr = time.perf_counter_ns()
-            res = self.io.read_now([(layer, e, s) for e, s in reads], "demand")
+            res = self.io.read_now([(layer, e, s) for e, s in reads], "demand", wait=self.wait)
             st.io_wait_ns += time.perf_counter_ns() - tr
             ph["io_wait_ns"] += time.perf_counter_ns() - tr
             st.demand_reads += len(res)
