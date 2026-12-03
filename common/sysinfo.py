@@ -169,3 +169,14 @@ def run_manifest(**extra) -> dict:
 
 if __name__ == "__main__":
     print(json.dumps({**run_manifest(), "proc": asdict(proc_mem())}, indent=1))
+
+
+def on_ac_power() -> bool:
+    """True when the Mac runs on its charger (desktops always do). Unknown counts as battery."""
+    import subprocess
+
+    try:
+        out = subprocess.run(["pmset", "-g", "batt"], capture_output=True, text=True, timeout=2).stdout
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "'AC Power'" in out

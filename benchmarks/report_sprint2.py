@@ -311,6 +311,9 @@ def prefetch_report(d: Path) -> str:
     base = next((r for r in rs if r["name"] == "s27_E5-earlystart"), None) or next(r for r in rs if "E5" in r["name"])
     h = base["header"]
     L = ["# Sprint 2 — Runtime prefetch (S2.7)", "",
+         "> **Superseded on AC power.** These gains were measured while the GPU clocked down during read waits. With the GPU kept "
+         "warm (now the default on AC), combined prefetch made decode ~4-5 ms *slower* at both cache sizes: see "
+         "`gpu_idle_slowdown.md`.", "",
          f"Fixed decode-cache budget {h['args']['budget_gb']} GB, base configuration = the S2.4 winner "
          f"(`{h['cache_cfg']['policy']}`, {h['cache_cfg']['phase_mode']}), packed store, async I/O pool. One-layer "
          "lookahead: after layer l routes, the predictor scores layer l+1 and the top-M candidates whose predicted "

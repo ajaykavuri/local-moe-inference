@@ -36,7 +36,7 @@ _MX = {np.dtype(np.uint32): mx.uint32, np.dtype(np.uint16): mx.uint16, np.dtype(
        np.dtype(np.float16): mx.float16, np.dtype(np.float32): mx.float32}
 
 
-WAIT_MODES = ("block", "warm")     # how the main thread waits for reads; see CacheRuntime.wait
+WAIT_MODES = ("auto", "block", "warm")     # how the main thread waits for reads; see CacheRuntime.wait
 
 
 class SlotPool:
@@ -89,7 +89,7 @@ class CacheRuntime:
 
     def __init__(self, spec, store, cfg: CacheConfig, phase_ref: dict, *, predictor=None, prefetch_m: int = 8,
                  io_workers: int = 16, record_events: bool = False, overlap: bool = True,
-                 min_score: float = 0.0, wait_mode: str = "block"):
+                 min_score: float = 0.0, wait_mode: str = "auto"):
         from storage.io.aio import IOPool
 
         if prefetch_m > 0 and predictor is not None and cfg.prefetch_slots < prefetch_m:
@@ -117,19 +117,30 @@ class CacheRuntime:
         if wait_mode not in WAIT_MODES:
             raise ValueError(f"wait_mode must be one of {WAIT_MODES}")
         self.wait_mode = wait_mode
+        self._resolve_wait_mode()
         self._warm = mx.ones((256, 256), dtype=mx.float32)
         mx.eval(self._warm)
 
     # ------------------------------------------------------------------ waiting for reads
+    def _resolve_wait_mode(self) -> None:
+        """Per request: "auto" keeps the GPU warm on AC power and sleeps on battery. With the GPU warm, prefetch
+        slowed decode down at both cache sizes tested, so "auto" also turns prefetch off then. An explicit "warm" or "block"
+        leaves prefetch as configured."""
+        from common.sysinfo import on_ac_power
+
+        self.active_wait = self.wait_mode if self.wait_mode != "auto" else ("warm" if on_ac_power() else "block")
+        self.prefetch_on = self.M > 0 and not (self.wait_mode == "auto" and self.active_wait == "warm")
+
     def wait(self, futs) -> None:
         """Decode only: while reads are in flight, optionally keep the GPU busy with tiny throwaway kernels.
 
         Sleeping through a read lets the chip power down, and the real GPU work that follows runs about twice as
         slowly (reports/gpu_idle_slowdown.md). Bevy (arXiv:2611.04794, §5.1) reports the same GPU clock drop on an
         Apple M6 and runs a dummy kernel in its baselines; the idea of keeping the GPU busy is theirs.
+        Faster but hungrier: 0.31 -> 0.86 J/token (CPU+GPU) at a 3.3 GB cache, so "auto" does it on AC power only.
         Only timing changes: no model value depends on the mode. Polling from the CPU instead (no kernels) was
         tried and rejected: it made a 1,123-token prefill take 57-108 s, probably by starving the read threads."""
-        if self.wait_mode == "warm" and self.phase.get("phase") == "decode":
+        if self.active_wait == "warm" and self.phase.get("phase") == "decode":
             while not all(f.done() for f in futs):
                 mx.eval(self._warm @ self._warm)
 
@@ -141,6 +152,7 @@ class CacheRuntime:
         self.prev2 = [None] * L
 
     def on_request_start(self) -> None:
+        self._resolve_wait_mode()
         self._drain()
         self._reset_routes()
         if self.predictor is not None:
@@ -295,7 +307,7 @@ class CacheRuntime:
             # pinned until the next sync. Applied with AND without a predictor, so that prefetch is
             # compared against a baseline that differs only in prefetching.
             mx.async_eval(out)
-        if self.M and phase == "decode":
+        if self.prefetch_on and phase == "decode":
             self._predict_next(self.pos[layer], ids.reshape(-1).astype(np.int64))
         elif phase == "prefill":
             # temporal context for the first decode token: the prompt's last (two) routed rows

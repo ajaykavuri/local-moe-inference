@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 OUT=runs/h2_8gb; mkdir -p "$OUT"
 [ "$(sysctl -n iogpu.wired_limit_mb)" -eq 0 ] || { echo "wired limit is not default"; exit 1; }
 run() { local name=$1; shift
-  uv run python -m benchmarks.run --mode cached --budget-gb 8.3 --packed --bench-set --cache warm --policy tinylfu --policy-kw tuned \
+  uv run python -m benchmarks.run --mode cached --wait-mode block --budget-gb 8.3 --packed --bench-set --cache warm --policy tinylfu --policy-kw tuned \
       --phase-mode separate --events --out "$OUT/${name}.jsonl" "$@" 2>&1 | grep -v PyTorch | tee -a "$OUT/log.txt"
 }
 run none-1

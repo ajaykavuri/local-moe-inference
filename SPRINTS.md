@@ -148,23 +148,27 @@ The upstream mlx-lm cross-check for Flint is therefore required, not optional.
 
 **Evidence so far (probe on Flint, 3.3 GB cache, 4 golden prompts; scratch code, single run):**
 - Cached experts alone can draft: 16–17 ms per drafted token with no host syncs or reads; the first drafted token matches the real one 71% of the time; 2.1 of 4 accepted.
+- **The bar has moved.** The numbers below predate keeping the GPU warm, which alone gives ~90–95 ms at 3.3 GB without drafting (`reports/gpu_idle_slowdown.md`). Drafting also keeps the GPU busy, so part of its apparent gain may be the same effect. Re-measure everything with the GPU kept warm.
 - Draft-then-verify in turns is barely worth it: 115 ms per accepted token vs. 124 ms plain, because verifying 5 tokens reads ~620 experts, including those of rejected tokens. If drafting cost nothing it would be ~94 ms. Longer drafts (K=8) and naively prefetching every draft hint both made it *slower* (139–176 ms).
 - A perfect (Belady) eviction policy would hit 75% of decode accesses at 3.3 GB, vs. 50–52% for LRU/TinyLFU: about half the misses. This is a much larger gap than the differences between the policies we tried.
 - Ruled out: splitting one expert's read into parallel chunks (no gain), and lossless compression as a headline (experts shrink only to 87.5%, and SSD-LLaMA already does it).
+
+**This is a form of speculative decoding** (Leviathan et al., 2211.17192), not a new family of technique. Drafting from part of the same model is self-speculative decoding; drafting *while* verifying is parallel speculative decoding (PEARL, 2408.11850). What may be untested is using them to fill one user's SSD stalls, and using drafts to decide which experts to evict.
 
 **Prior art to compare against and credit:** SpecMoE (2604.10152) and CCAMoE (2611.28550) already draft from resident experts; Bevy (2611.04794) fills SSD stalls with *other concurrent requests* on a 24 GB Mac; SpecMD (2602.03921), FlashMoE (2601.17063) and MoE-Infinity (2401.14361) study eviction; ST-MoE (2606.15453) already does spatial/temporal expert prediction. Before claiming novelty, repeat the literature search.
 
 ### Work items
 1. **Draft-informed cache ("a crystal ball for eviction").** Use the routes a draft asked for to decide what to keep and what to evict, not only what to prefetch. Evaluate in the simulator first, with recorded draft hints, against LRU, TinyLFU, Least-Stale (SpecMD), eviction by our n-gram predictor, and the Belady bound.
 2. **Drafting inside the stall.** While a layer waits for missing experts, the GPU drafts the *next* tokens from resident experts (Bevy's idea for one user: the other request is your own future). Demand reads always have priority, and draft kernels must not delay the verified token.
-3. **Verify only what is likely to pass.** Stop drafting when confidence drops, weighing expected accepted tokens against the extra experts the verify pass would read.
-4. **Exactness of multi-token verification.** In the probe 7 of 396 verified tokens differed from the golden ones. Find out whether that is batched floating-point rounding or a bug, and fix it or state the guarantee precisely.
-5. **Energy per token** for fully resident vs. offloaded vs. drafted decoding, at wall-clock and per accepted token. (Needs `sudo powermetrics`, run by the user.)
+3. **Standard speculative decoding as baselines.** Copying likely continuations from the prompt (no extra memory), and, if a small model with Flint's tokenizer exists, a separate draft model whose memory is taken out of the expert cache. Our drafter has to beat the simple ones.
+4. **Verify only what is likely to pass.** Stop drafting when confidence drops, weighing expected accepted tokens against the extra experts the verify pass would read.
+5. **Exactness of multi-token verification.** In the probe 7 of 396 verified tokens differed from the golden ones. Find out whether that is batched floating-point rounding or a bug, and fix it or state the guarantee precisely.
+6. **Energy per token** for fully resident vs. offloaded vs. drafted decoding, at wall-clock and per accepted token. (Needs `sudo powermetrics`, run by the user.)
 
 ### Postconditions
 - [ ] **S4.1 (gate for item 1)** `reports/sprint4_eviction.md` gives decode hit rates at 3 budgets on the held-out test split for every policy in item 1. **Go** if the draft-informed policy closes ≥ 1/3 of the gap between the best existing policy and Belady at 3.3 GB; otherwise stop and write up why.
-- [ ] **S4.2 (gate for items 2–3)** A serial prototype with confidence-based stopping (no stall overlap yet) is measured in alternating order against the best Sprint 2 configuration. **Go** to overlap only if projected time per token, using measured stall time, is ≥ 15% lower than that configuration.
-- [ ] **S4.3** Item 4 is resolved: either `pytest -m golden` passes with drafting enabled, or the report explains the cause and states what is guaranteed instead.
+- [ ] **S4.2 (gate for items 2–4)** A serial prototype with confidence-based stopping (no stall overlap yet) and the item 3 baselines are measured in alternating order against the best Sprint 2 configuration **with the GPU kept warm in all of them**. **Go** to overlap only if projected time per token, using measured stall time, is ≥ 15% lower than that configuration.
+- [ ] **S4.3** Item 5 is resolved: either `pytest -m golden` passes with drafting enabled, or the report explains the cause and states what is guaranteed instead.
 - [ ] **S4.4** If S4.2 is a go: stall-time drafting passes S4.3 and is benchmarked end to end (≥ 5 repeats, alternating order, p50/p95 TPOT, SSD bytes per accepted token, peak memory) against no drafting, serial drafting, and the best prefetcher.
 - [ ] **S4.5** A blog draft covers what worked, what did not, the Belady gap, and how each idea relates to the prior art above.
 

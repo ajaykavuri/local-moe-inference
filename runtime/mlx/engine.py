@@ -45,7 +45,7 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
                  nocache: bool = True, budget_bytes: int = 0, verify: str = "auto",
                  mlx_cache_limit: int | None = DEFAULT_MLX_CACHE_LIMIT, cache_cfg=None, predictor=None,
                  prefetch_m: int = 8, io_workers: int = 16, store=None, record_events: bool = False,
-                 overlap: bool = True, prefetch_min_score: float = 0.0, wait_mode: str = "block") -> Engine:
+                 overlap: bool = True, prefetch_min_score: float = 0.0, wait_mode: str = "auto") -> Engine:
     """mlx_cache_limit: cap on MLX's freed-buffer cache in offload modes. Slot tensors have a
     different size on nearly every call, so uncapped the allocator cache grows ~0.25 GB per MoE
     layer during prefill (measured: 8 GiB by layer 28 of one 512-token chunk); 512 MiB keeps a

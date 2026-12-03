@@ -1,5 +1,7 @@
 # Sprint 2 — Runtime prefetch (S2.7)
 
+> **Superseded on AC power.** These gains were measured while the GPU clocked down during read waits. With the GPU kept warm (now the default on AC), combined prefetch made decode ~4-5 ms *slower* at both cache sizes: see `gpu_idle_slowdown.md`.
+
 Fixed decode-cache budget 3.3 GB, base configuration = the S2.4 winner (`tinylfu`, separate), packed store, async I/O pool. One-layer lookahead: after layer l routes, the predictor scores layer l+1 and the top-M candidates whose predicted membership clears the tier's confidence cutoff (chosen on the val split, `configs/prefetch_tuned.json`) are read into the prefetch FIFO. Benchmark set, 5 repeats, 64 new tokens. Decode-phase metrics only.
 
 | run | predictor | M | cutoff | TPOT p50 / p95 (ms) | ΔTPOT vs E5 mean [95% CI] (ms) | demand-miss stall / token (ms) | demanded experts served by prefetch | prefetch accuracy (used / issued) | wasted prefetch GB / request | lead time p10 / p50 / p90 (ms) | late (in flight at demand) | candidates skipped as resident/in-flight |

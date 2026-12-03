@@ -1,6 +1,6 @@
 # The GPU slows down while we wait for the SSD
 
-**Status: measured, off by default (`--wait-mode warm`). Golden tests, prefetch on top, and power use are still to do.**
+**Status: on by default on AC power, off on battery.**
 
 Decoding with expert misses took about 30 ms per token longer than the read waits explained. The extra time is real GPU (and some CPU) work running slower because the chip powers down while the engine sleeps waiting for a read.
 
@@ -31,8 +31,34 @@ Benchmark set, 64 tokens, TinyLFU + separate prefill, packed store, no prefetch,
 
 CPU polling was removed because of the prefill collapse, probably from starving the read threads of the GIL. These runs kept the GPU warm in prefill too, with no clear benefit; the committed version does it only while decoding.
 
+## The GPU clock really does drop
+
+`powermetrics` at 1 Hz on battery, 3.3 GB cache, mirrored 60 s blocks, 3 per mode, outputs checked against the golden files (`benchmarks/latency/power_ab.py`). CPU + GPU + ANE only; the SSD and display are not included.
+
+| mode | TPOT (ms) | GPU clock while active (MHz) | CPU+GPU+ANE power (W) | energy per token (J) |
+|---|---|---|---|---|
+| sleep while waiting | 120.4 | **342** (near its 338 MHz minimum) | 2.6 | 0.31 |
+| GPU kept warm | 95.0 | **1,574** (maximum 1,578) | 9.0 | 0.86 |
+
+The GPU never gets a long enough run of work to clock up. Keeping it busy is 21% faster here and costs about 2.8x the energy per token (+0.55 J).
+
+## Prefetch no longer pays when the GPU is kept warm
+
+Benchmark set, 5 repeats per run, order none / combined / combined / none, on AC power, GPU kept warm in all runs.
+
+| cache | no prefetch, TPOT p50 of the two runs (ms) | combined prefetch, p50 of the two runs (ms) | mean change from prefetch [95% CI] (ms) | drift between the no-prefetch runs (ms) |
+|---|---|---|---|---|
+| 3.3 GB | 90.7 / 89.8 | 95.9 / 97.4 | +4.7 [+4.0, +5.3] | -0.0 |
+| 8.3 GB | 59.9 / 62.1 | 66.4 / 64.1 | +3.9 [+2.3, +5.8] | +3.2 |
+
+Prefetch still removes misses (139 to 114 per token at 3.3 GB), but the time spent waiting on reads does not fall and it adds about 3 ms of CPU work. The 8.3 GB effect is close to that session's drift. The gains in `sprint2_prefetch.md` were measured with the old waiting behaviour; a likely but untested reason for them is that prefetching kept the chip busier. 3 of 100 requests at 8.3 GB were dropped for swap growth. Only combined prefetch was re-tested.
+
+## What the engine does now
+
+`wait_mode="auto"` (default) keeps the GPU warm, with prefetch off, on AC power, and keeps the old behaviour on battery, re-checked at every request. `--wait-mode warm` or `block` forces either. Golden tests with the GPU kept warm: 80 of 80 pass.
+
 ## Not established
 
-- The cause is inferred from timing. Clock frequencies were not read (that needs `sudo powermetrics`), so "clock drop" rests on Bevy's report plus the pause experiment.
-- Energy cost of the throwaway kernels, which matters on battery.
-- Whether prefetch still helps on top.
+- Whether smaller or less frequent kernels hold the clock up for less energy.
+- Whole-machine energy, including the SSD.
+- Comparisons across sessions: AC and battery runs differ by several ms, so only compare rows within one table.

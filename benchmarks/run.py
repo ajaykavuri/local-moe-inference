@@ -58,8 +58,9 @@ def main() -> None:
     ap.add_argument("--io-workers", type=int, default=16)
     ap.add_argument("--no-early-start", action="store_true", help="do not launch a layer's GPU work before the next sync "
                     "(how H2.1 ran; default is early start)")
-    ap.add_argument("--wait-mode", choices=("block", "warm"), default="block",
-                    help="warm: keep the GPU busy with throwaway kernels while decode waits for reads")
+    ap.add_argument("--wait-mode", choices=("auto", "block", "warm"), default="auto",
+                    help="warm: keep the GPU busy with throwaway kernels while decode waits for reads (faster, ~2.8x the energy); "
+                    "auto: warm on AC power, block on battery, resolved per request and recorded in every row")
     ap.add_argument("--events", action="store_true", help="write the prefetch/cache event stream next to --out")
     ap.add_argument("--prefill-chunk", type=int, help="override runtime.prefill_chunk")
     ap.add_argument("--split", default="test")
@@ -145,6 +146,7 @@ def main() -> None:
                 if cdelta is not None:
                     row["cache"] = a.cache
                     row["cache_stats"] = cdelta
+                    row["wait_mode"], row["prefetch_on"] = eng.runtime.active_wait, eng.runtime.prefetch_on
                     row["resident_expert_bytes"] = eng.runtime.cache.counts()["cache"] * eng.runtime.pool.expert_nbytes
                     if ev_f is not None:
                         write_events(ev_f, eng, r["id"], rep)

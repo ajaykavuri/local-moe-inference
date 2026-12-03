@@ -150,3 +150,26 @@ def test_warm_wait_is_bit_exact_and_decode_only(tiny_spec, tiny_manifest, refs, 
         assert_same(generate(e, p, NEW_TOKENS, prefill_chunk=CHUNK), ref)
     assert phases and set(phases) == {"decode"}
     close_engine(e)
+
+
+@pytest.mark.parametrize("ac", [True, False])
+def test_auto_wait_mode_follows_power_source(tiny_spec, tiny_manifest, refs, predictor, monkeypatch, ac):
+    """auto: GPU kept warm and prefetch off on AC power; sleep and prefetch as configured on battery; re-checked per
+    request, and explicit modes override it."""
+    import common.sysinfo as si
+
+    monkeypatch.setattr(si, "on_ac_power", lambda: ac)
+    e = _cached(tiny_spec, tiny_manifest, CacheConfig(8, 16, phase_mode="separate", prefetch_slots=8), predictor=predictor, prefetch_m=4)
+    rt = e.runtime
+    assert rt.wait_mode == "auto"
+    assert_same(generate(e, PROMPTS[0], NEW_TOKENS, prefill_chunk=CHUNK), refs[0])
+    assert (rt.active_wait, rt.prefetch_on) == (("warm", False) if ac else ("block", True))
+    assert (rt.cache.prefetch["issued"] == 0) == ac
+    monkeypatch.setattr(si, "on_ac_power", lambda: not ac)          # charger plugged in / pulled between requests
+    assert_same(generate(e, PROMPTS[1], NEW_TOKENS, prefill_chunk=CHUNK), refs[1])
+    assert rt.active_wait == ("block" if ac else "warm")
+    for m in ("warm", "block"):
+        rt.wait_mode = m
+        assert_same(generate(e, PROMPTS[2], NEW_TOKENS, prefill_chunk=CHUNK), refs[2])
+        assert (rt.active_wait, rt.prefetch_on) == (m, True)
+    close_engine(e)
