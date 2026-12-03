@@ -362,7 +362,40 @@ def prefetch_report(d: Path) -> str:
         v = "**yes**" if hi < 0 else ("**no — slower**" if lo > 0 else "**no (within noise)**")
         L.append(f"- `{name.replace('s27_', '')}`: ΔTPOT {dm:+.1f} ms [{lo:+.1f}, {hi:+.1f}] → {v}")
     L.append("")
+    L += prefetch_8gb_section(d.parent / "h2_8gb")
     return "\n".join(L)
+
+
+def prefetch_8gb_section(d: Path) -> list[str]:
+    """Prefetch at an 8.3 GB cache: each setup run twice in mirrored order (scripts/prefetch_8gb.sh)."""
+    order = ("none-1", "combined-1", "trigram-1", "trigram-2", "combined-2", "none-2")
+    if not all((d / f"{n}.jsonl").exists() for n in order):
+        return []
+    R = {n: load_run(d / f"{n}.jsonl")["rows"] for n in order}
+    L = ["## Prefetch at an 8.3 GB cache", "",
+         "Same base configuration and benchmark set, 5 repeats per run, run in the order " + " → ".join(order) +
+         " so slow drift cancels out (on battery, other apps open). Δ is the mean TPOT difference against both no-prefetch runs "
+         "pooled, with a 95% bootstrap CI; swap-flagged rows are excluded from timings.", "",
+         "| setup | TPOT p50 run 1 / run 2 (ms) | pooled p50 (ms) | ΔTPOT mean [95% CI] (ms) | read stall / token (ms) | demand reads / token | "
+         "prefetches issued / token | used / issued | late | rows excluded |", "|---|---|---|---|---|---|---|---|---|---|"]
+    base = R["none-1"] + R["none-2"]
+    for k in ("none", "combined", "trigram"):
+        rows = R[f"{k}-1"] + R[f"{k}-2"]
+        tok = sum(r["new_tokens"] - 1 for r in rows)
+        tot = lambda grp, key: sum(r["cache_stats"][grp].get(key, 0) for r in rows)
+        stall = (tot("runtime", "decode_io_wait_ns") + tot("runtime", "decode_prefetch_wait_ns")) / 1e6 / tok
+        lts = [lead_times(d / f"{k}-{i}.events.jsonl") for i in (1, 2)]
+        n = sum(x.get("n", 0) for x in lts)
+        late = f"{sum(x.get('late', 0) for x in lts) / n:.0%}" if n else "—"
+        delta = "—" if k == "none" else "{:+.1f} [{:+.1f}, {:+.1f}]".format(*bootstrap_tpot(base, rows))
+        iss = tot("prefetch", "issued")
+        L.append(f"| {k} | {timing(R[k + '-1'])['tpot50']:.1f} / {timing(R[k + '-2'])['tpot50']:.1f} | {timing(rows)['tpot50']:.1f} | {delta} | "
+                 f"{stall:.1f} | {tot('decode', 'misses') / tok:.0f} | {iss / tok:.0f} | "
+                 + (f"{tot('prefetch', 'used') / iss:.2f}" if iss else "—") + f" | {late} | {timing(rows)['invalid']}/{len(rows)} |")
+    dm, lo, hi = bootstrap_tpot(R["none-1"], R["none-2"])
+    L += ["", f"Drift between the first and last run (both without prefetch): {dm:+.1f} ms [{lo:+.1f}, {hi:+.1f}]. The trigram "
+          "tables use 0.34 GB outside the cache budget, so trigram's lead over combined is not at equal memory.", ""]
+    return L
 
 
 def main() -> None:
@@ -384,6 +417,10 @@ def main() -> None:
         out = REPO_ROOT / "reports/sprint2_prefetch.md"
         out.write_text(prefetch_report(d))
         pats = ("s27_*.jsonl",)
+        (data / "prefetch_8gb").mkdir(exist_ok=True)
+        for p in (d.parent / "h2_8gb").glob("*.jsonl"):
+            if not p.name.endswith(".events.jsonl"):
+                shutil.copy(p, data / "prefetch_8gb" / p.name)
     for p in (d / "reruns").glob("s23_*.jsonl") if a.what == "cache" else ():
         (data / "reruns").mkdir(exist_ok=True)
         shutil.copy(p, data / "reruns" / p.name)

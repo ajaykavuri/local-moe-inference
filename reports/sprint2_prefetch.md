@@ -28,3 +28,15 @@ Duplicate prefetch reads are impossible by construction (a candidate that is res
 - `E9-trigram`: ΔTPOT -8.4 ms [-9.7, -7.1] → **yes**
 - `E9-trigram-M12`: ΔTPOT -7.2 ms [-8.7, -5.6] → **yes**
 - `E9-trigram-M4`: ΔTPOT -6.1 ms [-8.8, -2.9] → **yes**
+
+## Prefetch at an 8.3 GB cache
+
+Same base configuration and benchmark set, 5 repeats per run, run in the order none-1 → combined-1 → trigram-1 → trigram-2 → combined-2 → none-2 so slow drift cancels out (on battery, other apps open). Δ is the mean TPOT difference against both no-prefetch runs pooled, with a 95% bootstrap CI; swap-flagged rows are excluded from timings.
+
+| setup | TPOT p50 run 1 / run 2 (ms) | pooled p50 (ms) | ΔTPOT mean [95% CI] (ms) | read stall / token (ms) | demand reads / token | prefetches issued / token | used / issued | late | rows excluded |
+|---|---|---|---|---|---|---|---|---|---|
+| none | 86.9 / 87.8 | 87.4 | — | 33.1 | 62 | 0 | — | — | 4/50 |
+| combined | 83.4 / 82.3 | 83.1 | -4.1 [-5.6, -2.6] | 30.9 | 56 | 8 | 0.77 | 35% | 0/50 |
+| trigram | 80.3 / 79.3 | 79.5 | -6.1 [-8.3, -3.9] | 25.8 | 38 | 39 | 0.71 | 55% | 3/50 |
+
+Drift between the first and last run (both without prefetch): +1.5 ms [-0.6, +3.7]. The trigram tables use 0.34 GB outside the cache budget, so trigram's lead over combined is not at equal memory.
