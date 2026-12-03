@@ -267,11 +267,13 @@ class CacheRuntime:
             self.events.append((t0, -1, "call", layer * self.E, phase, t_sync_end, time.perf_counter_ns(),
                                 len(uniq), len(reads), len(plan.waits)))
         out = self._compute(mod, x, ids, plan, args, kwargs)
+        if self.overlap and phase == "decode":
+            # Launch this layer's expert kernels now; the host then predicts / submits next-layer reads (or
+            # just builds the next layer's graph) while the GPU computes. The slots this call reads stay
+            # pinned until the next sync. Applied with AND without a predictor, so that prefetch is
+            # compared against a baseline that differs only in prefetching.
+            mx.async_eval(out)
         if self.M and phase == "decode":
-            if self.overlap:
-                # launch this layer's expert kernels now, then predict + submit next-layer reads on the
-                # host while the GPU computes (the slots this call reads stay pinned until the next sync)
-                mx.async_eval(out)
             self._predict_next(self.pos[layer], ids.reshape(-1).astype(np.int64))
         elif phase == "prefill":
             # temporal context for the first decode token: the prompt's last (two) routed rows

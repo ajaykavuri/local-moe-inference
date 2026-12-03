@@ -88,6 +88,7 @@ def test_e1_matches_golden(e1, meta, rid):
 # S2.6: prefetch enabled. Each config runs all golden prompts with one engine whose cache persists
 # across them (the realistic case: later prompts start with a warm, partly polluted cache).
 CACHED = {
+    "0gb-e1-packed": dict(budget_gb=0.0, policy="lru", phase_mode="shared", packed=True, prefetch=None),
     "2gb-shared-lru-extents": dict(budget_gb=2.0, policy="lru", phase_mode="shared", packed=False, prefetch=None),
     "6gb-separate-tinylfu-packed": dict(budget_gb=6.0, policy="tinylfu", phase_mode="separate", packed=True, prefetch=None),
     "4gb-separate-lru-prefetch-packed": dict(budget_gb=4.0, policy="lru", phase_mode="separate", packed=True,
@@ -109,12 +110,13 @@ def cached_engine(request, real_spec, real_manifest):
         d = default_out(CONFIG)
         if not (d / "manifest.json").exists():
             pytest.skip("packed store not built (python -m storage.packer.pack)")
-        kw["store"] = PackedStore(d, ckpt_path=real_spec.path, nocache=False)
+        kw["store"] = PackedStore(d, ckpt_path=real_spec.path, nocache=True)
     if c["prefetch"]:
         kw["predictor"], _ = trained_predictor(CONFIG, c["prefetch"], real_spec)
     cfg = CacheConfig(int(c["budget_gb"] * 1e9 // nb), 256, policy=c["policy"], phase_mode=c["phase_mode"],
                       prefetch_slots=16 if c["prefetch"] else 0)
-    eng = build_engine(real_spec, "cached", real_manifest, nocache=False, cache_cfg=cfg, prefetch_m=8, **kw)
+    # nocache: reading through the OS file cache grows it by GBs next to a wired multi-GB pool (H2.1 saw swap grow here)
+    eng = build_engine(real_spec, "cached", real_manifest, nocache=True, cache_cfg=cfg, prefetch_m=8, **kw)
     eng.golden_cfg = c
     yield eng
     close_engine(eng)
@@ -127,7 +129,7 @@ def test_cached_matches_golden(cached_engine, meta, rid):
     c = cached_engine.golden_cfg
     limit = int((c["budget_gb"] * 1e9 + 300 * 1.4e6) + 4 * 2**30)
     g = load_golden(GDIR / f"{rid}.npz")
-    with MemWatch(max_footprint=limit) as w:
+    with MemWatch(max_footprint=limit, max_swap_growth=2**30) as w:
         out = generate(cached_engine, g["prompt_ids"].tolist(), meta["max_new_tokens"],
                        prefill_chunk=meta["prefill_chunk"], topk=meta["topk_logits"])
     errs = compare(g, result_to_arrays(out))

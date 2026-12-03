@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from prefetch.ngram import NgramConfig, NgramPredictor, _pairs, _Trigrams
+from prefetch.ngram import NgramConfig, NgramPredictor, _Trigrams
 
 pytestmark = pytest.mark.synthetic
 E, L = 16, 3
@@ -55,27 +55,39 @@ def test_online_session_state_resets():
     assert p._s_tm.sum() == 0
 
 
-def test_vectorized_trigram_equals_dense_reference():
+def test_trigram_equals_brute_force_counts():
     rng = np.random.default_rng(0)
     E2, T = 32, 400
-    c1, c2, tg = (rng.integers(0, E2, (T, 3)) for _ in range(3))
+    # top-k routing never repeats an expert within one set
+    c1, c2, tg = (np.array([rng.choice(E2, 3, replace=False) for _ in range(T)]) for _ in range(3))
     t = _Trigrams(E2)
     t.fit(c1, c2, tg)
     lower = rng.random(E2)
     lower /= lower.sum()
-    for _ in range(30):
-        a, b = rng.integers(0, E2, 3), rng.integers(0, E2, 3)
-        got = t.smoothed_mean(a, b, lower, 2.0, 1)
-        x, y = _pairs(a[None], b[None])
-        rows = []
-        for c in np.unique(x.astype(np.int64) * E2 + y):
-            i = np.searchsorted(t.ckeys, c)
-            if i < len(t.ckeys) and t.ckeys[i] == c:
-                row = np.zeros(E2)
-                lo, hi = np.searchsorted(t.keys, c * E2), np.searchsorted(t.keys, c * E2 + E2)
-                row[t.keys[lo:hi] - c * E2] = t.cnt[lo:hi]
-                rows.append((row + 2.0 * lower) / (t.ccnt[i] + 2.0))
-        if rows:
-            assert np.allclose(got, np.mean(rows, axis=0))
-        else:
-            assert got is None
+    checked = 0
+    for min_count in (1, 2):
+        for _ in range(40):
+            a, b = rng.choice(E2, 3, replace=False), rng.choice(E2, 3, replace=False)
+            rows = []
+            for x in a:
+                for y in b:
+                    m = (c1 == x).any(1) & (c2 == y).any(1)      # tokens where the pair occurred
+                    if m.sum() >= min_count:
+                        row = np.bincount(tg[m].ravel(), minlength=E2)
+                        rows.append((row + 2.0 * lower) / (m.sum() + 2.0))
+            got = t.smoothed_mean(a, b, lower, 2.0, min_count)
+            if rows:
+                assert np.allclose(got, np.mean(rows, axis=0))
+                checked += 1
+            else:
+                assert got is None
+    assert checked > 20
+
+
+def test_trigram_tables_are_compact():
+    rng = np.random.default_rng(1)
+    E2 = 256
+    c1, c2, tg = (np.array([rng.choice(E2, 6, replace=False) for _ in range(500)]) for _ in range(3))
+    t = _Trigrams(E2)
+    t.fit(c1, c2, tg)
+    assert t.nbytes <= 3 * len(t.cnt) + 8 * (E2 * E2 + 1)

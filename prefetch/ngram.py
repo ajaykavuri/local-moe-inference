@@ -56,66 +56,61 @@ def _pairs(a: np.ndarray, b: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
 
 
 class _Trigrams:
-    """Sparse counts N(c1, c2, e) and N(c1, c2) for one layer, as sorted int64 keys."""
+    """Counts N(c1, c2, e) and N(c1, c2) for one layer, stored compactly: a direct index over the E*E
+    contexts plus (expert id, count) entries, 3 bytes each for E <= 256. An earlier layout with sorted
+    int64 keys took 2.1 GB over Flint's 94 tables, i.e. as much RAM as ~1,500 cached experts."""
 
     def __init__(self, E: int):
         self.E = E
-        self.keys = np.zeros(0, np.int64)
-        self.cnt = np.zeros(0, np.float32)
-        self.ckeys = np.zeros(0, np.int64)
-        self.ccnt = np.zeros(0, np.float32)
-        self.lo = self.hi = self.e_of = np.zeros(0, np.int64)
+        self.start = None                                  # [E*E + 1] first entry of each context
+        self.n = None                                      # [E*E] tokens in which the context occurred
+        self.e_of = np.zeros(0, np.uint8)
+        self.cnt = np.zeros(0, np.uint16)
+
+    @property
+    def nbytes(self) -> int:
+        return sum(a.nbytes for a in (self.start, self.n, self.e_of, self.cnt) if a is not None)
 
     def fit(self, c1: np.ndarray, c2: np.ndarray, tgt: np.ndarray) -> None:
         """c1, c2, tgt: [T, k] rows aligned in time (one context pair set per target row)."""
         E = self.E
         if len(tgt) == 0:
             return
-        a, b = _pairs(c1, c2)                                   # [T*k*k]
-        ctx = a.astype(np.int64) * E + b                         # context id per pair
+        a, b = _pairs(c1, c2)
         T, k = tgt.shape
-        ctx_rows = ctx.reshape(T, -1)                            # [T, k*k]
+        ctx_rows = (a.astype(np.int64) * E + b).reshape(T, -1)   # [T, k*k] context ids
         trip = (np.repeat(ctx_rows, k, axis=1) * E + np.tile(tgt, (1, ctx_rows.shape[1]))).ravel()
-        self.keys, cnt = np.unique(trip, return_counts=True)
-        self.cnt = cnt.astype(np.float32)
+        keys, cnt = np.unique(trip, return_counts=True)           # sorted by (context, e)
+        self.e_of = (keys % E).astype(np.uint8 if E <= 256 else np.uint16)
+        self.cnt = cnt.astype(np.uint16 if cnt.max() < 65536 else np.uint32)
+        per_ctx = np.bincount(keys // E, minlength=E * E)
+        self.start = np.concatenate([[0], np.cumsum(per_ctx)]).astype(np.uint32)
         # a context "occurrence" = one token where the pair co-occurred (dedupe within the row)
         cr = np.sort(ctx_rows, axis=1)
         keep = np.ones_like(cr, bool)
         keep[:, 1:] = cr[:, 1:] != cr[:, :-1]
-        self.ckeys, ccnt = np.unique(cr[keep], return_counts=True)
-        self.ccnt = ccnt.astype(np.float32)
-        # keys are sorted by (context, e): precompute each context's row range once
-        self.lo = np.searchsorted(self.keys, self.ckeys * E)
-        self.hi = np.searchsorted(self.keys, self.ckeys * E + E)
-        self.e_of = (self.keys % E).astype(np.int64)
+        self.n = np.bincount(cr[keep], minlength=E * E).astype(np.uint32)
 
     def smoothed_mean(self, c1: np.ndarray, c2: np.ndarray, lower: np.ndarray, alpha: float,
                       min_count: int) -> np.ndarray | None:
-        """mean over the context pairs (c1 x c2) seen >= min_count times of
-        (N(ctx, e) + alpha * lower(e)) / (N(ctx) + alpha); None if no pair qualifies.
-        Vectorized: sum_r N(r, e) / (n_r + alpha) is scattered straight into one [E] vector."""
-        E = self.E
-        if len(self.ckeys) == 0:
+        """mean over the context pairs (c1 x c2) seen >= max(min_count, 1) times of
+        (N(ctx, e) + alpha * lower(e)) / (N(ctx) + alpha); None if no pair qualifies."""
+        if self.start is None:
             return None
+        E = self.E
         a, b = _pairs(c1[None, :], c2[None, :])
         ctx = np.unique(a.astype(np.int64) * E + b)
-        i = np.clip(np.searchsorted(self.ckeys, ctx), 0, len(self.ckeys) - 1)
-        n = np.where(self.ckeys[i] == ctx, self.ccnt[i], 0.0)
-        ok = n >= min_count
+        n = self.n[ctx]
+        ok = n >= max(min_count, 1)
         if not ok.any():
             return None
-        i, n = i[ok], n[ok]
-        lo, lens = self.lo[i], self.hi[i] - self.lo[i]
-        R = len(i)
+        ctx, n = ctx[ok], n[ok].astype(np.float64)
+        lo = self.start[ctx].astype(np.int64)
+        lens = self.start[ctx + 1].astype(np.int64) - lo
         inv = 1.0 / (n + alpha)
-        tot = int(lens.sum())
-        if tot:
-            row = np.repeat(np.arange(R), lens)
-            idx = np.repeat(lo - (np.cumsum(lens) - lens), lens) + np.arange(tot)
-            acc = np.bincount(self.e_of[idx], weights=self.cnt[idx] * inv[row], minlength=E)
-        else:
-            acc = np.zeros(E)
-        return acc / R + lower * float(np.mean(alpha * inv))
+        idx = np.repeat(lo - (np.cumsum(lens) - lens), lens) + np.arange(int(lens.sum()))
+        acc = np.bincount(self.e_of[idx], weights=self.cnt[idx] * np.repeat(inv, lens), minlength=E)
+        return acc / len(ctx) + lower * float(np.mean(alpha * inv))
 
 
 @dataclass

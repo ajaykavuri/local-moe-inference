@@ -101,14 +101,14 @@ The upstream mlx-lm cross-check for Flint is therefore required, not optional.
 
 ### Postconditions
 - [x] **S2.1** `pytest tests/cache` (marker `synthetic`) passes: unit tests for every policy (including a scan test where 2Q/TinyLFU keeps a protected working set that LRU loses) and for pin safety (a pinned expert is never evicted, checked with a property test over randomized access sequences).
-- [ ] **S2.2** In the engine (not the simulator) with a persistent cache at ≥ 2 byte budgets, `pytest -m synthetic` and `pytest -m golden` pass with the same equality criteria as S1.3a/S1.3c, under both the shared-cache and phase-separated configurations.
-- [ ] **S2.3** `reports/sprint2_cache_policies.md` compares E1–E5 at ≥ 3 byte budgets (for example ≈ 5%, 20%, 50% of routed-expert bytes). It reports hit rate, SSD bytes read, eviction rate, TPOT, TTFT, and peak RSS, with simulator vs. engine hit rates within 2 percentage points of each other.
-- [ ] **S2.4** The same report runs the 4-way prefill/decode comparison from §8.4 on the pollution workload. It reports decode-cache hit rate after prefill, total bytes read, and TPOT, and **names the winning configuration** that later work uses.
+- [x] **S2.2** In the engine (not the simulator) with a persistent cache at ≥ 2 byte budgets, `pytest -m synthetic` and `pytest -m golden` pass with the same equality criteria as S1.3a/S1.3c, under both the shared-cache and phase-separated configurations.
+- [x] **S2.3** `reports/sprint2_cache_policies.md` compares E1–E5 at ≥ 3 byte budgets (for example ≈ 5%, 20%, 50% of routed-expert bytes). It reports hit rate, SSD bytes read, eviction rate, TPOT, TTFT, and peak RSS, with simulator vs. engine hit rates within 2 percentage points of each other.
+- [x] **S2.4** The same report runs the 4-way prefill/decode comparison from §8.4 on the pollution workload. It reports decode-cache hit rate after prefill, total bytes read, and TPOT, and **names the winning configuration** that later work uses.
 - [x] **S2.5** `reports/sprint2_predictor_offline.md` gives Recall@M and Precision@M for M ∈ {6, 8, 12, 16} for P0–P5 on the **held-out test split** (split by request, with a test that asserts no request ID appears in two splits). It also gives a distribution-shift result (train general, test coding) and predictor CPU time per (token, layer). The P2–P5 tiers each state whether they beat P1 (popularity) by more than run-to-run noise.
-- [ ] **S2.6** `pytest tests/io` (marker `synthetic`) passes: concurrent duplicate requests produce exactly one read; cancelled or late reads never enter the cache; a read whose buffer is still referenced is never recycled; an injected failed prefetch falls back to a demand load. `pytest -m synthetic` and `pytest -m golden` also pass with prefetch enabled.
-- [ ] **S2.7** `reports/sprint2_prefetch.md` compares E5 vs. E6/E7/E8 (+ E9 if trigrams passed S2.5) at a fixed byte budget. It reports demand-miss stall time, prefetch hit rate, wasted prefetched bytes, lead-time distribution, duplicate-prefetch rate, and **TPOT with p50/p95 over ≥ 5 repeats**. It states plainly whether prefetch lowered TPOT beyond noise. A negative result is acceptable if it comes with an I/O timeline explaining why.
-- [ ] **S2.8** Packed store: `pytest tests/storage` checks every expert in the packed files byte-for-byte against the in-place extent store (checksums for all 12,032 experts), and checks that a changed packed file or source shard is refused at startup. `pytest -m golden` passes with E1 reading from the packed store. The cold expert-read microbenchmark from S1.5 is re-run on the packed store and reported next to the S1.5 numbers (target: ≈ the 0.54 ms coalesced-read time).
-- [ ] **S2.9** Fixed-pool cache: `pytest -m synthetic` and `pytest -m golden` pass with it, with the same equality criteria as S1.3a/S1.3c. A test asserts that a call where every expert hits makes no copy of expert weights. MLX active memory stays flat across repeated requests (added to `tests/test_memory_leaks.py`). The E0-max all-hit case (`coding-001` after it filled the cache) is re-measured; the report gives its TPOT next to the Sprint 1 floor (42 ms) and E0 (14 ms).
+- [x] **S2.6** `pytest tests/io` (marker `synthetic`) passes: concurrent duplicate requests produce exactly one read; cancelled or late reads never enter the cache; a read whose buffer is still referenced is never recycled; an injected failed prefetch falls back to a demand load. `pytest -m synthetic` and `pytest -m golden` also pass with prefetch enabled.
+- [x] **S2.7** `reports/sprint2_prefetch.md` compares E5 vs. E6/E7/E8 (+ E9 if trigrams passed S2.5) at a fixed byte budget. It reports demand-miss stall time, prefetch hit rate, wasted prefetched bytes, lead-time distribution, duplicate-prefetch rate, and **TPOT with p50/p95 over ≥ 5 repeats**. It states plainly whether prefetch lowered TPOT beyond noise. A negative result is acceptable if it comes with an I/O timeline explaining why.
+- [x] **S2.8** Packed store: `pytest tests/storage` checks every expert in the packed files byte-for-byte against the in-place extent store (checksums for all 12,032 experts), and checks that a changed packed file or source shard is refused at startup. `pytest -m golden` passes with E1 reading from the packed store. The cold expert-read microbenchmark from S1.5 is re-run on the packed store and reported next to the S1.5 numbers (target: ≈ the 0.54 ms coalesced-read time).
+- [x] **S2.9** Fixed-pool cache: `pytest -m synthetic` and `pytest -m golden` pass with it, with the same equality criteria as S1.3a/S1.3c. A test asserts that a call where every expert hits makes no copy of expert weights. MLX active memory stays flat across repeated requests (added to `tests/test_memory_leaks.py`). The E0-max all-hit case (`coding-001` after it filled the cache) is re-measured; the report gives its TPOT next to the Sprint 1 floor (42 ms) and E0 (14 ms).
 
 ---
 
@@ -139,6 +139,34 @@ The upstream mlx-lm cross-check for Flint is therefore required, not optional.
 - [ ] **S3.10** Layer-major prefill: `pytest -m synthetic` and `pytest -m golden` pass with it enabled (bit-identical router selections and greedy tokens), and `reports/sprint3_long_context.md` compares it with chunk-major prefill on the benchmark set's long prompt and the 32k case: TTFT, prefill SSD bytes, peak staging memory, and the fraction of read time hidden behind compute.
 - [ ] **S3.9** `reports/sprint3_long_context.md` runs the 32k case with the Sprint 2 best cache configuration, under BF16 KV and the best accepted S3.4 KV config, with and without the adaptive budget (E15). It reports TTFT, TPOT p50/p95, SSD bytes read in prefill and in decode, peak footprint split into KV / resident experts / non-expert weights / runtime (measured, §5.1), swap growth (must be ≤ 64 MB; no `INVALID_SWAP`), the retrieval answer, and greedy agreement over the first 128 generated tokens against a layer-streaming (E0-ref) reference of the same prompt.
 - [ ] **S3.8** `reports/final_summary.md` contains the E0–E15 results table for Flint (and the applicable subset for Nemotron). Each row links to its config and raw data, and the summary answers the §18 research question directly, including negative results.
+
+---
+
+## Sprint 4 — Look-Ahead Experiments (research, for the winter-break blog)
+
+**Goal:** Test whether a single user's own *draft* tokens can do two jobs at once: use the GPU while it waits on the SSD, and tell the cache which experts are coming. Each idea has a cheap go/no-go gate; a "no" is written up, not hidden.
+
+**Evidence so far (probe on Flint, 3.3 GB cache, 4 golden prompts; scratch code, single run):**
+- Cached experts alone can draft: 16–17 ms per drafted token with no host syncs or reads; the first drafted token matches the real one 71% of the time; 2.1 of 4 accepted.
+- Draft-then-verify in turns is barely worth it: 115 ms per accepted token vs. 124 ms plain, because verifying 5 tokens reads ~620 experts, including those of rejected tokens. If drafting cost nothing it would be ~94 ms. Longer drafts (K=8) and naively prefetching every draft hint both made it *slower* (139–176 ms).
+- A perfect (Belady) eviction policy would hit 75% of decode accesses at 3.3 GB, vs. 50–52% for LRU/TinyLFU: about half the misses. This is a much larger gap than the differences between the policies we tried.
+- Ruled out: splitting one expert's read into parallel chunks (no gain), and lossless compression as a headline (experts shrink only to 87.5%, and SSD-LLaMA already does it).
+
+**Prior art to compare against and credit:** SpecMoE (2604.10152) and CCAMoE (2611.28550) already draft from resident experts; Bevy (2611.04794) fills SSD stalls with *other concurrent requests* on a 24 GB Mac; SpecMD (2602.03921), FlashMoE (2601.17063) and MoE-Infinity (2401.14361) study eviction; ST-MoE (2606.15453) already does spatial/temporal expert prediction. Before claiming novelty, repeat the literature search.
+
+### Work items
+1. **Draft-informed cache ("a crystal ball for eviction").** Use the routes a draft asked for to decide what to keep and what to evict, not only what to prefetch. Evaluate in the simulator first, with recorded draft hints, against LRU, TinyLFU, Least-Stale (SpecMD), eviction by our n-gram predictor, and the Belady bound.
+2. **Drafting inside the stall.** While a layer waits for missing experts, the GPU drafts the *next* tokens from resident experts (Bevy's idea for one user: the other request is your own future). Demand reads always have priority, and draft kernels must not delay the verified token.
+3. **Verify only what is likely to pass.** Stop drafting when confidence drops, weighing expected accepted tokens against the extra experts the verify pass would read.
+4. **Exactness of multi-token verification.** In the probe 7 of 396 verified tokens differed from the golden ones. Find out whether that is batched floating-point rounding or a bug, and fix it or state the guarantee precisely.
+5. **Energy per token** for fully resident vs. offloaded vs. drafted decoding, at wall-clock and per accepted token. (Needs `sudo powermetrics`, run by the user.)
+
+### Postconditions
+- [ ] **S4.1 (gate for item 1)** `reports/sprint4_eviction.md` gives decode hit rates at 3 budgets on the held-out test split for every policy in item 1. **Go** if the draft-informed policy closes ≥ 1/3 of the gap between the best existing policy and Belady at 3.3 GB; otherwise stop and write up why.
+- [ ] **S4.2 (gate for items 2–3)** A serial prototype with confidence-based stopping (no stall overlap yet) is measured in alternating order against the best Sprint 2 configuration. **Go** to overlap only if projected time per token, using measured stall time, is ≥ 15% lower than that configuration.
+- [ ] **S4.3** Item 4 is resolved: either `pytest -m golden` passes with drafting enabled, or the report explains the cause and states what is guaranteed instead.
+- [ ] **S4.4** If S4.2 is a go: stall-time drafting passes S4.3 and is benchmarked end to end (≥ 5 repeats, alternating order, p50/p95 TPOT, SSD bytes per accepted token, peak memory) against no drafting, serial drafting, and the best prefetcher.
+- [ ] **S4.5** A blog draft covers what worked, what did not, the Belady gap, and how each idea relates to the prior art above.
 
 ---
 

@@ -56,6 +56,8 @@ def main() -> None:
                     help="confidence cutoff on predicted membership, or 'tuned' (configs/prefetch_tuned.json, val-chosen)")
     ap.add_argument("--packed", nargs="?", const="default", help="read experts from the packed store (path or default)")
     ap.add_argument("--io-workers", type=int, default=16)
+    ap.add_argument("--no-early-start", action="store_true", help="do not launch a layer's GPU work before the next sync "
+                    "(how H2.1 ran; default is early start)")
     ap.add_argument("--events", action="store_true", help="write the prefetch/cache event stream next to --out")
     ap.add_argument("--prefill-chunk", type=int, help="override runtime.prefill_chunk")
     ap.add_argument("--split", default="test")
@@ -172,7 +174,8 @@ def cached_engine_kwargs(a, spec, manifest) -> dict:
     a.policy_kw_resolved = policy_kw
     cfg = CacheConfig(int(a.budget_gb * 1e9 // nb), a.ring_slots, policy=a.policy, policy_kw=policy_kw,
                       allocation=a.allocation, layer_weights=weights, phase_mode=a.phase_mode, prefetch_slots=pf_slots)
-    kw = {"cache_cfg": cfg, "io_workers": a.io_workers, "record_events": a.events, "prefetch_m": a.prefetch_m}
+    kw = {"cache_cfg": cfg, "io_workers": a.io_workers, "record_events": a.events, "prefetch_m": a.prefetch_m,
+          "overlap": not a.no_early_start}
     if a.prefetch != "none":
         if a.prefetch_min_score == "tuned":
             from common.sysinfo import REPO_ROOT

@@ -72,12 +72,19 @@ def sim_same_sequence(ds, h: dict) -> dict:
     return replay(ds, cfg_from_header(h), reqs, prefill_chunk=h["prefill_chunk"], max_decode=a["max_new"] - 1)
 
 
+def valid(rows) -> list:
+    """Rows without swap growth. INVALID_SWAP rows never enter a timing or memory figure (G3); cache counters keep
+    every row, because the cache state (and the simulator replay) depends on the full request sequence."""
+    return [r for r in rows if not r.get("INVALID_SWAP")]
+
+
 def timing(rows) -> dict:
+    invalid, rows = sum(bool(r.get("INVALID_SWAP")) for r in rows), valid(rows)
     return {"ttft50": pct([r["ttft_s"] for r in rows], 50), "ttft95": pct([r["ttft_s"] for r in rows], 95),
             "tpot50": 1e3 * pct([r["tpot_s"] for r in rows], 50), "tpot95": 1e3 * pct([r["tpot_s"] for r in rows], 95),
             "fp50": pct([r["mem"]["peak_footprint"] for r in rows], 50) / GiB,
             "fpmax": max(r["mem"]["peak_footprint"] for r in rows) / GiB,
-            "invalid": sum(bool(r.get("INVALID_SWAP")) for r in rows)}
+            "invalid": invalid}
 
 
 def label(run) -> tuple[str, float]:
@@ -124,10 +131,10 @@ def cache_report(d: Path, ds) -> str:
         L += ["", "## S2.3b Engine: E1–E5 on the benchmark set, simulator cross-check", "",
               f"Benchmark set ({len(eng[0]['header']['args']['ids'])} requests × {eng[0]['header']['args']['repeats']} repeats, "
               f"{eng[0]['header']['args']['max_new']} new tokens), one engine per row whose cache persists across "
-              "requests and repeats. *sim decode hit* replays the identical request sequence through the simulator "
+              "requests and repeats. Timings exclude rows whose swap grew (INVALID_SWAP). *sim decode hit* replays the identical request sequence through the simulator "
               "with the configuration recorded in the run header; S2.3 requires |Δ| ≤ 2 points.", "",
               "| config | budget | decode hit | sim decode hit | Δ (pts) | total hit | sim total hit | SSD GB / req | evictions / access | "
-              "TTFT p50 / p95 (s) | TPOT p50 / p95 (ms) | peak footprint p50 / max (GiB) | INVALID_SWAP |",
+              "TTFT p50 / p95 (s) | TPOT p50 / p95 (ms) | peak footprint p50 / max (GiB) | rows excluded (INVALID_SWAP) |",
               "|---|---|---|---|---|---|---|---|---|---|---|---|---|"]
         worst = 0.0
         for run in sorted(eng, key=lambda r: (label(r)[1], label(r)[0])):
@@ -144,6 +151,23 @@ def cache_report(d: Path, ds) -> str:
                      f"{t['fp50']:.2f} / {t['fpmax']:.2f} | {t['invalid']} |")
         L += ["", f"**Simulator vs engine: largest |Δ| = {worst:.2f} points** "
               f"({'within' if worst <= 2 else 'OUTSIDE'} the 2-point requirement)."]
+
+        again = runs(d / "reruns", "s23_")
+        if again:
+            orig = {r["name"]: r for r in eng}
+            L += ["", "### Repeatability: four configurations measured again in a later session", "",
+                  "The table above is one session (on battery). These configurations were re-run hours later (on AC, with "
+                  "other apps open) because the originals had swap-flagged rows or a 15 s laptop sleep nearby. They are NOT "
+                  "substituted into the table: the drift between sessions is as large as the differences between policies, so "
+                  "mixing sessions would bias the comparison. One TinyLFU 3.3 GB row near the sleep remains in the table.", "",
+                  "| config | budget | TPOT p50 table / re-run (ms) | rows excluded table / re-run |", "|---|---|---|---|"]
+            drift = []
+            for run in sorted(again, key=lambda r: label(r)[1]):
+                t0, t1 = timing(orig[run["name"]]["rows"]), timing(run["rows"])
+                drift.append(abs(t1["tpot50"] - t0["tpot50"]))
+                L.append(f"| {label(run)[0]} | {label(run)[1]:g} GB | {t0['tpot50']:.0f} / {t1['tpot50']:.0f} | {t0['invalid']} / {t1['invalid']} |")
+            L += ["", f"**Session-to-session drift reaches {max(drift):.0f} ms in TPOT p50, so TPOT differences of that size between "
+                  "policies at the same budget are not meaningful.** Hit rates and bytes read are deterministic and unaffected."]
 
     # ---- S2.4 pollution
     pol = runs(d, "s24_")
@@ -167,6 +191,7 @@ def cache_report(d: Path, ds) -> str:
                                 + r["cache_stats"]["decode"]["prefetch_hits"] for r in al) / \
                 max(1, sum(r["cache_stats"]["decode"]["accesses"] for r in al))
             e = engine_totals(rows)
+            rows = valid(rows)
             turns = [r for r in rows if r["id"] not in longs]
             tpot = 1e3 * pct([r["tpot_s"] for r in turns], 50)
             gb = e["raw"]["bytes_read"] / 1e9
@@ -179,6 +204,8 @@ def cache_report(d: Path, ds) -> str:
         win = min(scored)
         L += ["", f"**Winner (lowest session-turn TPOT p50, ties broken by total SSD bytes): "
               f"`{win[2].replace('s24_', '')}`.** Later Sprint 2 work (S2.7) uses this configuration.",
+              "The margin between configurations 2 and 3 is ~1 ms, within the drift above: separation itself is supported by "
+              "the SSD-byte and long-prompt TTFT columns, the choice of TinyLFU over LRU is not.",
               "Configuration 4 changes the prefill chunk size, which changes floating-point accumulation order, so "
               "its outputs are not expected to be bit-identical to the 512-chunk golden files (S2.2 covers configurations 1–3)."]
 
@@ -222,15 +249,14 @@ def cache_report(d: Path, ds) -> str:
         L += ["", "Destination alignment matters: the same packed read into misaligned buffers costs ~1.4 ms cold "
               "(F_NOCACHE cannot DMA into them); the engine's MLX pool rows are 16 KiB-aligned."]
 
-    # ---- golden
-    log = d / "h2_1.log"
-    if log.exists():
-        m = re.findall(r"(\d+ passed[^\n]*)", log.read_text())
-        if m:
-            L += ["", "## Correctness (S2.2 / S2.6 / S2.8 golden half)", "",
-                  f"`pytest -m golden -k cached` (3 cached-engine configurations × 20 golden prompts: 2 GB shared LRU on "
-                  f"the in-place store, 6 GB phase-separated TinyLFU on the packed store, 4 GB separate LRU with "
-                  f"prefetch on the packed store): **{m[0]}**."]
+    # ---- golden (latest run of the cached golden tests)
+    log = d / "golden_cached.log"
+    m = re.findall(r"(\d+ passed[^\n]*)", log.read_text()) if log.exists() else []
+    if m:
+        L += ["", "## Correctness (S2.2 / S2.6 / S2.8 golden half)", "",
+              "`pytest -m golden -k cached`, 20 golden prompts per configuration: no cache on the packed store (E1), 2 GB shared LRU "
+              "on the in-place store, 6 GB phase-separated TinyLFU on the packed store, and 4 GB separate LRU with prefetch on the "
+              f"packed store: **{m[-1]}**."]
     L.append("")
     return "\n".join(L)
 
@@ -267,7 +293,7 @@ def bootstrap_tpot(base_rows, rows, B=4000, seed=0) -> tuple[float, float, float
     """Mean TPOT difference (rows - base, ms) with a 95% CI, resampling repeats within each request."""
     rng = np.random.default_rng(seed)
     by = lambda rs: {i: np.array([r["tpot_s"] for r in rs if r["id"] == i]) for i in {r["id"] for r in rs}}
-    a, b = by(base_rows), by(rows)
+    a, b = by(valid(base_rows)), by(valid(rows))
     ids = sorted(set(a) & set(b))
     d = np.mean([b[i].mean() - a[i].mean() for i in ids]) * 1e3
     boots = []
@@ -280,7 +306,9 @@ def prefetch_report(d: Path) -> str:
     rs = runs(d, "s27_")
     if not rs:
         raise SystemExit("no s27_*.jsonl runs")
-    base = next(r for r in rs if "E5" in r["name"])
+    # Baseline = no prefetch but with the same early GPU start the prefetch runs use. `E5-base` predates that
+    # fix (its GPU work started only at the next sync), so it is kept as a row but not used as the baseline.
+    base = next((r for r in rs if r["name"] == "s27_E5-earlystart"), None) or next(r for r in rs if "E5" in r["name"])
     h = base["header"]
     L = ["# Sprint 2 — Runtime prefetch (S2.7)", "",
          f"Fixed decode-cache budget {h['args']['budget_gb']} GB, base configuration = the S2.4 winner "
@@ -322,7 +350,10 @@ def prefetch_report(d: Path) -> str:
                  f"{pf['used'] / max(pf['issued'], 1):.3f} | {pf['wasted'] * EXPERT_BYTES / 1e9 / max(len(rows), 1):.2f} | "
                  + (f"{lt['p10']:.2f} / {lt['p50']:.2f} / {lt['p90']:.2f} | {lt['late_frac']:.1%} | " if "p50" in lt else "— | — | ")
                  + f"{pf['skipped_resident'] / max(cand, 1):.1%} |")
-    L += ["", "Duplicate prefetch reads are impossible by construction (a candidate that is resident or already in "
+    L += ["", "Runs were sequential on a Mac in normal use (browser and music player open), so treat differences of a few ms "
+          "between predictors as ties. Between-run activity is not captured by the CIs, which resample repeats within a run; "
+          "`E5-earlystart` and `E5-earlystart-end` bracket the trigram runs and show how far the machine drifted.", "",
+          "Duplicate prefetch reads are impossible by construction (a candidate that is resident or already in "
           "flight is skipped; a demand for an in-flight expert waits on that read), so the duplicate-prefetch rate is 0; "
           "the last column is how often deduplication fired. Stall = decode-phase main-thread time blocked on demand "
           "reads plus in-flight prefetches it needed, per decode token.", "",
@@ -353,6 +384,9 @@ def main() -> None:
         out = REPO_ROOT / "reports/sprint2_prefetch.md"
         out.write_text(prefetch_report(d))
         pats = ("s27_*.jsonl",)
+    for p in (d / "reruns").glob("s23_*.jsonl") if a.what == "cache" else ():
+        (data / "reruns").mkdir(exist_ok=True)
+        shutil.copy(p, data / "reruns" / p.name)
     for pat in pats:
         for p in d.glob(pat):
             if not p.name.endswith(".events.jsonl"):

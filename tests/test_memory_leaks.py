@@ -93,3 +93,22 @@ def test_stream_generate_repeated_is_flat(tiny_spec):
         assert _no_hooks(tiny_spec, st.lm)
         active.append(mx.get_active_memory())
     assert max(active[2:]) - min(active[2:]) < 1 * 2**20, active
+
+
+def test_closed_cached_engines_free_their_pool(tiny_spec, tiny_manifest):
+    """Building and closing cached engines in one process (as the golden tests do) must not accumulate pools."""
+    import weakref
+
+    from cache.manager import CacheConfig
+    from runtime.mlx.engine import close_engine
+
+    mx.clear_cache()
+    base = mx.get_active_memory()
+    slots = int(100e6 // tiny_spec.expert_nbytes(tiny_spec.moe_layers[0]))     # ~100 MB pool each
+    for i in range(3):
+        eng = build_engine(tiny_spec, "cached", tiny_manifest, cache_cfg=CacheConfig(slots, 16))
+        generate(eng, _prompt(i, 60), 4, prefill_chunk=64)
+        pool = weakref.ref(eng.runtime.pool)
+        close_engine(eng)                       # the handle `eng` stays alive, like a pytest fixture's
+        assert pool() is None, "closed engine still holds its expert pool"
+        assert mx.get_active_memory() - base < 5 * 2**20

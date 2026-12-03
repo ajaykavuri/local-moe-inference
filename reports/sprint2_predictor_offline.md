@@ -17,6 +17,8 @@ Recall@M = fraction of the router's 6 experts that are among the M predicted; Pr
 
 *Wasted MB/token @8*: bytes of the 8 predicted experts per layer that the router did not pick, summed over the 47 MoE layers, before any cache effect (an already-resident prediction costs no read; S2.7 measures the real waste).
 
+*CPU note*: P5's time was measured before its tables were compacted (2.1 GB to 0.34 GB, identical top-8 picks on 10,716 val predictions); the compact version takes ~80 µs per prediction on the same machine.
+
 ## Do P2–P5 beat P1 by more than noise?
 
 The predictors are deterministic, so run-to-run noise is request-sampling noise: 95% bootstrap CI of the recall difference vs P1, resampling whole test requests (2000 resamples).
