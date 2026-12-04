@@ -267,3 +267,26 @@ def test_busy_ns_is_the_union_of_intervals():
 def test_layer_order_needs_cached_mode(tiny_spec, tiny_manifest):
     with pytest.raises(ValueError, match="prefill_order"):
         build_engine(tiny_spec, "offload", tiny_manifest, prefill_order="layer")
+
+
+def test_recording_routes_does_not_keep_full_router_outputs_alive(tiny_spec, tiny_manifest, monkeypatch):
+    """The router's top-k indices are a slice of a [tokens, num_experts] array. Keeping the slices of a whole prompt kept
+    those arrays too: 1.6 GB on the 32k prompt, in recording runs only."""
+    import runtime.mlx.prefill as prefill
+
+    e = _engine(tiny_spec, tiny_manifest)
+    p = np.random.default_rng(1).integers(2, 512, size=6000).tolist()
+    active, real = [], prefill.busy_ns
+
+    def busy_ns(results):                 # called once per prompt, after the last layer and before the routes are stored
+        mx.synchronize()
+        active.append(mx.get_active_memory())
+        return real(results)
+
+    monkeypatch.setattr(prefill, "busy_ns", busy_ns)
+    for record in (False, False, True):
+        generate(e, p, 1, prefill_chunk=512, record_routes=record)
+    extra = active[2] - active[1]
+    full = len(p) * len(tiny_spec.moe_layers) * tiny_spec.num_experts * 4
+    assert extra < full / 2, (extra, full)
+    close_engine(e)

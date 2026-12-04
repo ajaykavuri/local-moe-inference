@@ -77,13 +77,14 @@ def memory_split(eng, kv_bytes: int, peak_footprint: int) -> dict:
     return d
 
 
-def measured_turn(eng, ids, max_new, *, chunk, guard, kv=None, record=False) -> tuple[object, dict]:
+def measured_turn(eng, ids, max_new, *, chunk, guard, kv=None, record=False,
+                  stop_on_eos=True) -> tuple[object, dict]:
     from benchmarks.run import cache_delta, cache_snapshot
     from runtime.mlx.engine import generate
 
     c0 = cache_snapshot(eng)
     with MemWatch(**guard) as w:
-        g = generate(eng, ids, max_new, prefill_chunk=chunk, record_routes=record, stop_on_eos=True, kv=kv, keep_kv=True)
+        g = generate(eng, ids, max_new, prefill_chunk=chunk, record_routes=record, stop_on_eos=stop_on_eos, kv=kv, keep_kv=True)
     m, d = w.summary(), cache_delta(c0, cache_snapshot(eng))
     nb, rt = eng.runtime.pool.expert_nbytes, d["runtime"]
     steps = np.asarray(g.decode_step_s) if g.decode_step_s else np.array([np.nan])
@@ -160,9 +161,17 @@ def cmd_run(a, spec, cfg, case, tok) -> None:
     with open(out, "w") as f:
         f.write(json.dumps({"type": "header", **run_manifest(), "args": vars(a), "model": cfg["model"], "prefill_chunk": chunk,
                             "prompt_tokens": len(case["ids"]), "depths": case["depths"], "has_reference": ref is not None}) + "\n")
+        if ref is not None and not a.no_check:
+            # untimed: all REF_TOKENS tokens (past the model's own end of turn) and every route against the reference
+            g, r = measured_turn(eng, case["ids"], REF_TOKENS, chunk=chunk, guard=guard, record=True, stop_on_eos=False)
+            r |= {"type": "check", "prefill_order": a.prefill_order, "budget_gb": a.budget_gb, "agreement": agreement(ref, g)}
+            del g
+            f.write(json.dumps(r) + "\n")
+            f.flush()
+            print(f"check against the reference: {r['agreement']} peak={r['mem']['peak_footprint'] / 2**30:.2f}GiB "
+                  f"swapΔ={r['mem']['swap_delta'] / 2**20:+.0f}MB", flush=True)
         for rep in range(a.repeats):
-            # routes are recorded (and compared) once; the other repeats time the engine without the recorder
-            for r in run_session(eng, tok, case, ref, max_new=a.max_new, chunk=chunk, guard=guard, record=rep == 0):
+            for r in run_session(eng, tok, case, ref, max_new=a.max_new, chunk=chunk, guard=guard):
                 r = {"type": "turn", "repeat": rep, "prefill_order": a.prefill_order, "budget_gb": a.budget_gb, **r}
                 f.write(json.dumps(r) + "\n")
                 f.flush()
@@ -190,6 +199,7 @@ def main() -> None:
     ap.add_argument("--wait-mode", choices=("auto", "block", "warm"), default="auto")
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--max-new", type=int, default=384, help="per turn; the model thinks before it answers")
+    ap.add_argument("--no-check", action="store_true", help="skip the untimed full comparison with the reference")
     ap.add_argument("--out")
     a = ap.parse_args()
     cfg, spec = load_model_config(a.config), spec_from_config(a.config)

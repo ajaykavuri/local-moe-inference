@@ -234,7 +234,8 @@ class LayerMajorPrefill:
             rt.note_prompt_routes(pos, ids[-1])
             if rec is not None:
                 for c in range(C):
-                    routes[c][i] = idx[c]
+                    # the host copy: the MLX indices are a slice that keeps the router's full [tokens, E] output alive
+                    routes[c][i] = (ids[c], idx[c][1])
             # Only the last chunk's output leaves the last layer, so only it needs that layer's experts.
             todo = range(C) if i < n_layers - 1 else (C - 1,)
             need = np.unique(np.concatenate([ids[c].reshape(-1) for c in todo]))
