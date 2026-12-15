@@ -12,6 +12,7 @@ Rules that apply to every sprint:
 - **G3. No hidden swap.** Every benchmark records swap usage before and after and samples memory pressure. A run whose swap grows by more than 64 MB is flagged as `INVALID_SWAP` in its results row.
 - **G4. Native routing is authoritative.** No code path changes, drops, or substitutes the experts the router selected.
 - **G5. Heavy runs are batched and announced.** Any run that touches the full real checkpoint (golden-reference generation, full-model correctness, benchmarks) is a *heavy run*. Heavy runs are grouped into **at most 2–3 sessions per sprint**. Before each session, Claude stops and notifies the user with the list of runs, the expected duration, the peak memory, and whether the session needs `sudo sysctl iogpu.wired_limit_mb=20480` (only the user runs sudo). This lets the user close other apps first. No heavy run starts without that confirmation.
+- **G6. Branches.** `main` holds the current best working code. Each sprint is a branch off `main`, with one commit per feature (for example KV compression, or the adaptive memory budget), made once that feature is tested and its results are in. When every postcondition and test of the sprint passes, the sprint branch goes into `main` by pull request, and the next sprint branches off `main`. Old sprint branches are kept.
 
 ---
 
