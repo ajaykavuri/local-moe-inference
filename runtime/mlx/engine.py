@@ -36,6 +36,7 @@ class Engine:
     load_s: float = 0.0
     prev_wired_limit: int | None = None
     runtime: object | None = None      # CacheRuntime in "cached" mode
+    kv: object | None = None           # KVConfig: how attention keys/values are stored (None = BF16, exact)
     prefiller: object | None = None    # LayerMajorPrefill when prefill_order == "layer"
 
 
@@ -47,14 +48,16 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
                  mlx_cache_limit: int | None = DEFAULT_MLX_CACHE_LIMIT, cache_cfg=None, predictor=None,
                  prefetch_m: int = 8, io_workers: int = 16, store=None, record_events: bool = False,
                  overlap: bool = True, prefetch_min_score: float = 0.0, wait_mode: str = "auto",
-                 prefill_order: str | None = None, prefill_hot=None, prefill_ahead_min_tokens: int | None = None) -> Engine:
+                 prefill_order: str | None = None, prefill_hot=None, prefill_ahead_min_tokens: int | None = None,
+                 kv=None) -> Engine:
     """mlx_cache_limit: cap on MLX's freed-buffer cache in offload modes. Slot tensors have a
     different size on nearly every call, so uncapped the allocator cache grows ~0.25 GB per MoE
     layer during prefill (measured: 8 GiB by layer 28 of one 512-token chunk); 512 MiB keeps a
     512-token prefill at ~2.3 GiB footprint.
     prefill_order: "layer" (default in "cached" mode) = all chunks through each layer, with two whole-layer
     staging buffers (runtime/mlx/prefill.py), and prompts never change the decode cache, whatever
-    cache_cfg.phase_mode says; "chunk" = each chunk through all layers. Same outputs."""
+    cache_cfg.phase_mode says; "chunk" = each chunk through all layers. Same outputs.
+    kv: KVConfig or preset name (runtime/mlx/kv.py). Anything but None / "bf16" is lossy."""
     from mlx_vlm.utils import load_model
 
     if mode not in MODES:
@@ -72,7 +75,9 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
     t0 = time.perf_counter()
     model = load_model(spec.path, lazy=True)
     lm = model.language_model
-    eng = Engine(spec=spec, lm=lm, mode=mode)
+    from runtime.mlx.kv import resolve
+
+    eng = Engine(spec=spec, lm=lm, mode=mode, kv=resolve(kv))
     eng.prev_wired_limit = prev_wired
     if mode != "resident":
         if manifest is None:
@@ -210,7 +215,9 @@ def generate(eng: Engine, prompt_ids: list[int], max_new_tokens: int, *, prefill
 
 def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk, stop_on_eos, kv=None, keep_kv=False) -> GenResult:
     lm = eng.lm
-    cache = lm.make_cache() if kv is None else kv
+    from runtime.mlx.kv import kv_nbytes, make_kv
+
+    cache = make_kv(lm, eng.kv) if kv is None else kv
     start = int(cache[0].offset)        # tokens already in the conversation
     eos = set(eng.spec.config.get("eos_token_id") or [])
     eos = eos if isinstance(eos, set) else {eos}
@@ -271,8 +278,44 @@ def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk,
         pos += 1
 
     routes = {ph: rec.stacked(ph) for ph in ("prefill", "decode")} if rec else {}
-    kv_bytes = sum(a.nbytes for c in cache for a in (c.state if isinstance(c.state, (list, tuple)) else [c.state])
-             if a is not None)
+    kv_bytes = kv_nbytes(cache)
     return GenResult(prompt_ids=list(prompt_ids), tokens=toks, topk_ids=np.stack(tk_ids), topk_logits=np.stack(tk_vals),
                      routes=routes, ttft_s=ttft, decode_step_s=steps, prefill_chunks=n_chunks, hit_eos=hit_eos,
-                     kv_bytes=int(kv_bytes), decode_t_ns=t_ns, kv=cache if keep_kv else None)
+                     kv_bytes=kv_bytes, decode_t_ns=t_ns, kv=cache if keep_kv else None)
+
+
+def score(eng: Engine, ids: list[int], *, prefill_chunk: int = 512) -> tuple[np.ndarray, np.ndarray]:
+    """Teacher-forced pass over `ids`: (negative log-likelihood of ids[1:], most likely next token at the same positions)."""
+    from runtime.mlx.kv import make_kv
+
+    lm, kv = eng.lm, make_kv(eng.lm, eng.kv)
+    if eng.runtime is not None:
+        eng.runtime.on_request_start()
+    try:
+        eng.phase["phase"] = "prefill"
+        starts = range(0, len(ids), prefill_chunk)
+        if eng.prefiller is not None:
+            hs = eng.prefiller.run(lm, list(ids), kv, prefill_chunk, all_hidden=True)
+        else:
+            hs = []
+            for s in starts:
+                hs.append(lm.model(mx.array([ids[s : s + prefill_chunk]]), cache=kv))
+                mx.eval(hs[-1], [c.state for c in kv])
+        nll, top = [], []
+        for s, h in zip(starts, hs):
+            target = mx.array(ids[s + 1 : s + 1 + h.shape[1]])
+            if target.size == 0:
+                continue
+            logits = lm.lm_head(h[0, : target.size].astype(mx.float32))
+            n = mx.logsumexp(logits, axis=-1) - mx.take_along_axis(logits, target[:, None], axis=-1)[:, 0]
+            t = mx.argmax(logits, axis=-1)
+            mx.eval(n, t)                  # one chunk at a time: [512, vocabulary] float32 is 0.3 GB
+            nll.append(np.array(n))
+            top.append(np.array(t))
+        return np.concatenate(nll), np.concatenate(top)
+    finally:
+        if eng.runtime is not None:
+            mx.synchronize()
+            if eng.prefiller is not None:
+                eng.prefiller.reset()
+            eng.runtime.on_request_end()

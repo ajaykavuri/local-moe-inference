@@ -62,8 +62,15 @@ def build_case(tok, target_tokens: int = 32_768, seed: int = 0) -> dict:
         raise ValueError(f"cannot build a prompt of ~{target_tokens} tokens (got {len(ids)})")
     depths = [len(tok.encode(text[: text.index(f"is {codes[j]}.")], add_special_tokens=False)) / len(ids) for j in ASK]
     return {"target_tokens": target_tokens, "seed": seed, "ids": ids, "lines": lo, "depths": depths,
-            "answers": [str(codes[j]) for j in ASK], "distractors": [str(c) for j, c in enumerate(codes) if j not in ASK],
+            "answers": [str(codes[j]) for j in ASK], "cities": cities, "codes": [str(c) for c in codes],
+            "distractors": [str(c) for j, c in enumerate(codes) if j not in ASK],
             "turn2_text": f"<|user|>{_question(cities[ASK[1]])}<|assistant|>"}
+
+
+def follow_up(case: dict, j: int) -> dict:
+    """The case seen as a later turn that asks for warehouse j (document order): usable with turn2_ids and answer_found(..., 0)."""
+    return {"turn2_text": f"<|user|>{_question(case['cities'][j])}<|assistant|>", "answers": [case["codes"][j]],
+            "distractors": [c for i, c in enumerate(case["codes"]) if i != j]}
 
 
 def turn2_ids(tok, case: dict, last_token: int) -> list[int]:

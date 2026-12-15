@@ -1,0 +1,239 @@
+{
+ "run": {
+  "hardware": {
+   "model": "Mac16,8",
+   "chip": "Apple M4 Pro",
+   "memsize_bytes": 25769803776,
+   "macos": "27.0.1",
+   "wired_limit_mb": 0
+  },
+  "git": {
+   "sha": "ecfd08c0d5f309ce926bfdd6eff135eb989669cf",
+   "dirty": true,
+   "diff_sha256": "86642a63b6162aaf"
+  },
+  "versions": {
+   "mlx": "0.32.5",
+   "mlx-metal": "0.32.5",
+   "mlx-vlm": "0.8.2",
+   "numpy": "2.5.5",
+   "transformers": "5.25.0"
+  },
+  "python": "3.13.5",
+  "swap_used_bytes_at_start": 0,
+  "memory_pressure_at_start": "normal"
+ },
+ "ac_power": false,
+ "args": {
+  "config": "configs/flint.yaml",
+  "layer": 5,
+  "contexts": [
+   1024,
+   8192,
+   32768
+  ],
+  "presets": [
+   "bf16",
+   "int8",
+   "int4",
+   "int4-g64",
+   "tq4",
+   "tq4k3v",
+   "tq3"
+  ],
+  "n": 40,
+  "rounds": 3,
+  "out": "runs/h3_kv/attention.json"
+ },
+ "rows": [
+  {
+   "context": 1024,
+   "preset": "bf16",
+   "decode_ms_per_layer_p50": 0.26056249953398947,
+   "chunk512_ms_per_layer_p50": 7.161707999330247,
+   "kv_bytes_per_layer": 2097152,
+   "bits_per_number": 16.0,
+   "decode_temp_bytes": 0
+  },
+  {
+   "context": 1024,
+   "preset": "int8",
+   "decode_ms_per_layer_p50": 0.360708500011242,
+   "chunk512_ms_per_layer_p50": 7.164708000345854,
+   "kv_bytes_per_layer": 1114112,
+   "bits_per_number": 8.5,
+   "decode_temp_bytes": 98304
+  },
+  {
+   "context": 1024,
+   "preset": "int4",
+   "decode_ms_per_layer_p50": 0.34887450237874873,
+   "chunk512_ms_per_layer_p50": 7.143416998587782,
+   "kv_bytes_per_layer": 655360,
+   "bits_per_number": 5.0,
+   "decode_temp_bytes": 65536
+  },
+  {
+   "context": 1024,
+   "preset": "int4-g64",
+   "decode_ms_per_layer_p50": 0.36179150083626155,
+   "chunk512_ms_per_layer_p50": 7.274457999301376,
+   "kv_bytes_per_layer": 589824,
+   "bits_per_number": 4.5,
+   "decode_temp_bytes": 469632
+  },
+  {
+   "context": 1024,
+   "preset": "tq4",
+   "decode_ms_per_layer_p50": 0.5125000006955815,
+   "chunk512_ms_per_layer_p50": 7.883207999839215,
+   "kv_bytes_per_layer": 540672,
+   "bits_per_number": 4.125,
+   "decode_temp_bytes": 8180
+  },
+  {
+   "context": 1024,
+   "preset": "tq4k3v",
+   "decode_ms_per_layer_p50": 0.5068119990028208,
+   "chunk512_ms_per_layer_p50": 7.632332999492064,
+   "kv_bytes_per_layer": 475136,
+   "bits_per_number": 3.625,
+   "decode_temp_bytes": 8180
+  },
+  {
+   "context": 1024,
+   "preset": "tq3",
+   "decode_ms_per_layer_p50": 0.5254165025689872,
+   "chunk512_ms_per_layer_p50": 7.597416999487905,
+   "kv_bytes_per_layer": 409600,
+   "bits_per_number": 3.125,
+   "decode_temp_bytes": 8184
+  },
+  {
+   "context": 8192,
+   "preset": "bf16",
+   "decode_ms_per_layer_p50": 0.361624999641208,
+   "chunk512_ms_per_layer_p50": 19.16625000012573,
+   "kv_bytes_per_layer": 16777216,
+   "bits_per_number": 16.0,
+   "decode_temp_bytes": 19476480
+  },
+  {
+   "context": 8192,
+   "preset": "int8",
+   "decode_ms_per_layer_p50": 0.6689374986308394,
+   "chunk512_ms_per_layer_p50": 18.979333999595838,
+   "kv_bytes_per_layer": 8912896,
+   "bits_per_number": 8.5,
+   "decode_temp_bytes": 98304
+  },
+  {
+   "context": 8192,
+   "preset": "int4",
+   "decode_ms_per_layer_p50": 0.6211454983713338,
+   "chunk512_ms_per_layer_p50": 18.921708997368114,
+   "kv_bytes_per_layer": 5242880,
+   "bits_per_number": 5.0,
+   "decode_temp_bytes": 65536
+  },
+  {
+   "context": 8192,
+   "preset": "int4-g64",
+   "decode_ms_per_layer_p50": 0.6274580009630881,
+   "chunk512_ms_per_layer_p50": 19.29983299851301,
+   "kv_bytes_per_layer": 4718592,
+   "bits_per_number": 4.5,
+   "decode_temp_bytes": 98304
+  },
+  {
+   "context": 8192,
+   "preset": "tq4",
+   "decode_ms_per_layer_p50": 0.7417710003210232,
+   "chunk512_ms_per_layer_p50": 22.926916000869824,
+   "kv_bytes_per_layer": 4325376,
+   "bits_per_number": 4.125,
+   "decode_temp_bytes": 8
+  },
+  {
+   "context": 8192,
+   "preset": "tq4k3v",
+   "decode_ms_per_layer_p50": 0.7511664989579003,
+   "chunk512_ms_per_layer_p50": 23.36125000147149,
+   "kv_bytes_per_layer": 3801088,
+   "bits_per_number": 3.625,
+   "decode_temp_bytes": 4
+  },
+  {
+   "context": 8192,
+   "preset": "tq3",
+   "decode_ms_per_layer_p50": 0.7555209995189216,
+   "chunk512_ms_per_layer_p50": 22.700375000567874,
+   "kv_bytes_per_layer": 3276800,
+   "bits_per_number": 3.125,
+   "decode_temp_bytes": 8
+  },
+  {
+   "context": 32768,
+   "preset": "bf16",
+   "decode_ms_per_layer_p50": 0.6400624988600612,
+   "chunk512_ms_per_layer_p50": 63.45437500203843,
+   "kv_bytes_per_layer": 67108864,
+   "bits_per_number": 16.0,
+   "decode_temp_bytes": 0
+  },
+  {
+   "context": 32768,
+   "preset": "int8",
+   "decode_ms_per_layer_p50": 1.5076665022206726,
+   "chunk512_ms_per_layer_p50": 64.61466700056917,
+   "kv_bytes_per_layer": 35651584,
+   "bits_per_number": 8.5,
+   "decode_temp_bytes": 35851392
+  },
+  {
+   "context": 32768,
+   "preset": "int4",
+   "decode_ms_per_layer_p50": 1.4391040003829403,
+   "chunk512_ms_per_layer_p50": 62.909832999139326,
+   "kv_bytes_per_layer": 20971520,
+   "bits_per_number": 5.0,
+   "decode_temp_bytes": 65536
+  },
+  {
+   "context": 32768,
+   "preset": "int4-g64",
+   "decode_ms_per_layer_p50": 1.4045210009498987,
+   "chunk512_ms_per_layer_p50": 62.37387500004843,
+   "kv_bytes_per_layer": 18874368,
+   "bits_per_number": 4.5,
+   "decode_temp_bytes": 65536
+  },
+  {
+   "context": 32768,
+   "preset": "tq4",
+   "decode_ms_per_layer_p50": 2.0574169993778924,
+   "chunk512_ms_per_layer_p50": 75.94987499760464,
+   "kv_bytes_per_layer": 17301504,
+   "bits_per_number": 4.125,
+   "decode_temp_bytes": 8
+  },
+  {
+   "context": 32768,
+   "preset": "tq4k3v",
+   "decode_ms_per_layer_p50": 1.9451249991107034,
+   "chunk512_ms_per_layer_p50": 73.79587499963236,
+   "kv_bytes_per_layer": 15204352,
+   "bits_per_number": 3.625,
+   "decode_temp_bytes": 8
+  },
+  {
+   "context": 32768,
+   "preset": "tq3",
+   "decode_ms_per_layer_p50": 1.9932079994759988,
+   "chunk512_ms_per_layer_p50": 74.57925000198884,
+   "kv_bytes_per_layer": 13107200,
+   "bits_per_number": 3.125,
+   "decode_temp_bytes": 12
+  }
+ ]
+}

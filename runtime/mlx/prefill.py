@@ -186,9 +186,11 @@ class LayerMajorPrefill:
     def close(self) -> None:
         self.stage.close()
 
-    def run(self, lm, prompt_ids: list[int], kv: list, chunk: int, rec=None, start: int = 0) -> mx.array:
+    def run(self, lm, prompt_ids: list[int], kv: list, chunk: int, rec=None, start: int = 0,
+            all_hidden: bool = False):
         """Final-norm hidden states of the last chunk, like lm.model(last_chunk, cache=kv) after all others.
-        start: tokens already in `kv` (a continued conversation); only labels the recorded positions."""
+        start: tokens already in `kv` (a continued conversation); only labels the recorded positions.
+        all_hidden: return the list of every chunk's hidden states instead (for scoring a text)."""
         from mlx_vlm.models.base import create_attention_mask
 
         rt, stage, model = self.rt, self.stage, lm.model
@@ -237,7 +239,7 @@ class LayerMajorPrefill:
                     # the host copy: the MLX indices are a slice that keeps the router's full [tokens, E] output alive
                     routes[c][i] = (ids[c], idx[c][1])
             # Only the last chunk's output leaves the last layer, so only it needs that layer's experts.
-            todo = range(C) if i < n_layers - 1 else (C - 1,)
+            todo = range(C) if all_hidden or i < n_layers - 1 else (C - 1,)
             need = np.unique(np.concatenate([ids[c].reshape(-1) for c in todo]))
 
             if stage.state[b] == "free":
@@ -291,7 +293,7 @@ class LayerMajorPrefill:
                     mx.eval(xs[c - self.max_queued])
             used, b = b, 1 - b
 
-        h = model.norm(xs[-1])
+        h = [model.norm(x) for x in xs] if all_hidden else model.norm(xs[-1])
         mx.eval(h, [c.state for c in kv])
         if used is not None:
             stage.release(used)

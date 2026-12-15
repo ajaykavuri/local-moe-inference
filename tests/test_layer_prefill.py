@@ -38,11 +38,15 @@ def _assert_idle(e):
     assert s.state == ["free", "free"] and s.futs == [{}, {}] and s.owner == [None, None] and not s.src.resident
 
 
-@pytest.mark.parametrize("cfg", [CacheConfig(0, 16), CacheConfig(8, 16, phase_mode="shared"), CFG, CacheConfig(80, 16)],
-                         ids=["no-cache", "small-shared", "medium-separate", "everything-fits"])
-@pytest.mark.parametrize("ahead", [0, 10**9], ids=["read-ahead", "demand-only"])
-def test_bit_exact(tiny_spec, tiny_manifest, refs, cfg, ahead):
-    e = _engine(tiny_spec, tiny_manifest, cfg, prefill_ahead_min_tokens=ahead)
+_CFGS = {"no-cache": CacheConfig(0, 16), "small-shared": CacheConfig(8, 16, phase_mode="shared"), "medium-separate": CFG,
+         "everything-fits": CacheConfig(80, 16)}
+
+
+# read-ahead with every cache setup; demand-only reads (the short-prompt path) with the two that differ most
+@pytest.mark.parametrize("name,ahead", [(n, 0) for n in _CFGS] + [("no-cache", 10**9), ("medium-separate", 10**9)],
+                         ids=[f"read-ahead-{n}" for n in _CFGS] + ["demand-only-no-cache", "demand-only-medium-separate"])
+def test_bit_exact(tiny_spec, tiny_manifest, refs, name, ahead):
+    e = _engine(tiny_spec, tiny_manifest, _CFGS[name], prefill_ahead_min_tokens=ahead)
     for p, ref in zip(ALL, refs):
         g = generate(e, p, NEW_TOKENS, prefill_chunk=CHUNK)
         assert_same(g, ref)

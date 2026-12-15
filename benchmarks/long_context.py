@@ -22,7 +22,7 @@ import mlx.core as mx
 import numpy as np
 
 from common.memwatch import MemWatch
-from common.sysinfo import run_manifest
+from common.sysinfo import on_ac_power, run_manifest
 
 REF_TOKENS = 128
 
@@ -95,7 +95,7 @@ def measured_turn(eng, ids, max_new, *, chunk, guard, kv=None, record=False,
            "prefill_io_wait_s": rt.get("prefill_io_wait_ns", 0) / 1e9, "prefill_sync_s": rt.get("prefill_sync_ns", 0) / 1e9,
            "stage_busy_s": rt["stage_busy_ns"] / 1e9, "stage_wasted_bytes": rt["stage_wasted_bytes"],
            "stage_layers": rt["stage_layers"], "stage_layers_waited": rt["stage_layers_waited"],
-           "wait_mode": eng.runtime.active_wait, "mem": m.as_dict(), "INVALID_SWAP": m.invalid_swap,
+           "wait_mode": eng.runtime.active_wait, "ac_power": on_ac_power(), "mem": m.as_dict(), "INVALID_SWAP": m.invalid_swap,
            "memory_split": memory_split(eng, g.kv_bytes, m.peak_footprint), "routes_recorded": record}
     return g, row
 
@@ -132,7 +132,7 @@ def cmd_ref(a, spec, cfg, case) -> None:
 
 
 def cmd_run(a, spec, cfg, case, tok) -> None:
-    from benchmarks.run import cached_engine_kwargs
+    from benchmarks.run import cached_engine_kwargs, tuned_policy_kw
     from runtime.mlx.engine import build_engine, close_engine
     from storage.manifest.build import manifest_path_from_config
 
@@ -146,6 +146,8 @@ def cmd_run(a, spec, cfg, case, tok) -> None:
         print("no reference file: turn 1 will not be checked", flush=True)
     # the Sprint 2 best cache configuration: TinyLFU, separate phases, packed store
     a.policy, a.policy_kw, a.phase_mode, a.allocation, a.ring_slots = "tinylfu", "tuned", "separate", "global", 256
+    if a.budget_gb not in (0.83, 3.3, 8.3):           # budgets without val-tuned parameters: the 3.3 GB ones
+        a.policy_kw = json.dumps(tuned_policy_kw("tinylfu", 3.3))
     a.prefetch, a.prefetch_m, a.prefetch_slots, a.packed, a.no_nocache = "none", 8, None, "default", False
     a.events, a.no_early_start, a.io_workers, a.prefill_ahead_min_tokens = False, False, 16, None
     kw = cached_engine_kwargs(a, spec, None)
@@ -154,14 +156,14 @@ def cmd_run(a, spec, cfg, case, tok) -> None:
     guard = {"max_footprint": int(limit * 2**30), "max_swap_growth": 2**30}
     manifest = json.loads(manifest_path_from_config(a.config).read_text())
     with MemWatch(**guard):
-        eng = build_engine(spec, "cached", manifest, **kw)
+        eng = build_engine(spec, "cached", manifest, kv=a.kv, **kw)
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     chunk = cfg["runtime"]["prefill_chunk"]
     with open(out, "w") as f:
         f.write(json.dumps({"type": "header", **run_manifest(), "args": vars(a), "model": cfg["model"], "prefill_chunk": chunk,
                             "prompt_tokens": len(case["ids"]), "depths": case["depths"], "has_reference": ref is not None}) + "\n")
-        if ref is not None and not a.no_check:
+        if ref is not None and not a.no_check and a.kv == "bf16":
             # untimed: all REF_TOKENS tokens (past the model's own end of turn) and every route against the reference
             g, r = measured_turn(eng, case["ids"], REF_TOKENS, chunk=chunk, guard=guard, record=True, stop_on_eos=False)
             r |= {"type": "check", "prefill_order": a.prefill_order, "budget_gb": a.budget_gb, "agreement": agreement(ref, g)}
@@ -172,7 +174,7 @@ def cmd_run(a, spec, cfg, case, tok) -> None:
                   f"swapΔ={r['mem']['swap_delta'] / 2**20:+.0f}MB", flush=True)
         for rep in range(a.repeats):
             for r in run_session(eng, tok, case, ref, max_new=a.max_new, chunk=chunk, guard=guard):
-                r = {"type": "turn", "repeat": rep, "prefill_order": a.prefill_order, "budget_gb": a.budget_gb, **r}
+                r = {"type": "turn", "repeat": rep, "prefill_order": a.prefill_order, "budget_gb": a.budget_gb, "kv": a.kv, **r}
                 f.write(json.dumps(r) + "\n")
                 f.flush()
                 ag = r["agreement"]
@@ -199,6 +201,7 @@ def main() -> None:
     ap.add_argument("--wait-mode", choices=("auto", "block", "warm"), default="auto")
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--max-new", type=int, default=384, help="per turn; the model thinks before it answers")
+    ap.add_argument("--kv", default="bf16", help="KV format (runtime/mlx/kv.py); anything else is lossy, so the reference check is skipped")
     ap.add_argument("--no-check", action="store_true", help="skip the untimed full comparison with the reference")
     ap.add_argument("--out")
     a = ap.parse_args()
