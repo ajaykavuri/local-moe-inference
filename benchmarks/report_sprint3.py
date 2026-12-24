@@ -294,6 +294,143 @@ def kv() -> str:
     return "\n".join(L)
 
 
+def _interval_union(iv) -> float:
+    total, hi = 0, 0
+    for a, b in sorted(iv):
+        total += max(0, b - max(a, hi))
+        hi = max(hi, b)
+    return total
+
+
+def extract_timeline(events: Path, rep: int = 1) -> dict:
+    """Per-layer times of one prefill from the raw event stream (ms from the first read)."""
+    ev = [json.loads(l) for l in events.read_text().splitlines()]
+    calls = {e["layer"]: e for e in ev if e["rep"] == rep and e["event"] == "call" and e["detail"][0] == "prefill"}
+    end = max(int(e["detail"][2]) for e in calls.values())
+    reads = defaultdict(list)
+    for e in ev:
+        if e["rep"] == rep and e["event"] == "read" and e["bytes"] and e["start_ns"] < end:
+            reads[e["layer"]].append((e["start_ns"], e["end_ns"]))
+    t0 = min(a for r in reads.values() for a, _ in r)
+    ms = lambda t: round((t - t0) / 1e6, 3)
+    rows = []
+    for l in sorted(calls):
+        d = calls[l]["detail"]
+        rows.append({"layer": l, "read_start": ms(min(a for a, _ in reads[l])) if reads[l] else None,
+                     "read_end": ms(max(b for _, b in reads[l])) if reads[l] else None,
+                     "read_busy": round(_interval_union(reads[l]) / 1e6, 3), "reads": len(reads[l]),
+                     "router_ready": ms(int(d[1])), "wait_end": ms(int(d[2])), "needed": int(d[3])})
+    return {"request": calls[min(calls)]["req"], "repeat": rep, "unit": "ms since the first read", "layers": rows}
+
+
+def timeline_svg(t: dict) -> str:
+    rows, left, top, rh, W = t["layers"], 60, 64, 13, 1000
+    tmax = max(r["wait_end"] for r in rows) * 1.03
+    x = lambda ms: left + ms / tmax * (W - left - 20)
+    H = top + rh * len(rows) + 40
+    o = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {W} {H}" font-family="sans-serif" font-size="11" fill="#222">',
+         f'<rect width="{W}" height="{H}" fill="#fff"/>',
+         f'<text x="{left}" y="18" font-size="14">Layer-major prefill of {t["request"]}: when each layer is read, waited for and computed</text>']
+    for i, (c, name) in enumerate((("#2a78d6", "SSD reads"), ("#e34948", "main thread waits for reads"), ("#b9b8b2", "GPU: experts, then attention + router of the next layer"))):
+        o += [f'<rect x="{left + i * 210}" y="30" width="12" height="10" fill="{c}"/>', f'<text x="{left + i * 210 + 17}" y="39">{name}</text>']
+    for k in range(0, int(tmax) + 1, 500):
+        o += [f'<line x1="{x(k):.1f}" x2="{x(k):.1f}" y1="{top - 6}" y2="{H - 34}" stroke="#e4e4e0"/>', f'<text x="{x(k):.1f}" y="{H - 18}" text-anchor="middle">{k / 1000:.1f} s</text>']
+    bar = lambda a, b, y, h, c: f'<rect x="{x(a):.1f}" y="{y:.1f}" width="{max(0.6, x(b) - x(a)):.1f}" height="{h}" fill="{c}"/>'
+    for i, r in enumerate(rows):
+        y = top + i * rh
+        if i % 5 == 0 or i == len(rows) - 1:
+            o.append(f'<text x="{left - 8}" y="{y + 9}" text-anchor="end">layer {r["layer"]}</text>')
+        if r["read_start"] is not None:
+            o.append(bar(r["read_start"], r["read_end"], y, 5, "#2a78d6"))
+        o.append(bar(r["router_ready"], r["wait_end"], y + 5, 5, "#e34948"))
+        if i + 1 < len(rows):
+            o.append(bar(r["wait_end"], rows[i + 1]["router_ready"], y + 5, 5, "#b9b8b2"))
+    return "\n".join(o + ["</svg>", ""])
+
+
+def overlap_decode() -> list[str]:
+    rs = ab_rows("overlap-3.3")[1]
+    q = lambda a, f: float(np.mean([f(r) for r in rs if r["arm"] == a]))
+    L = ["## Decode", "",
+         "In decode, reading layer *l+1* early means guessing its six experts. The activation predictor passed its gate (`sprint3_predictors.md`), so overlap now runs in decode too: the reads for layer *l+1* are queued "
+         "right behind layer *l*'s own. Held-out prompts, 3.3 GB cache, GPU kept warm. Overlap figures are per token, from 6 prompts with every read recorded (which slows the run a little); TPOT is from the timed session, 20 prompts × 6 rounds.", "",
+         "| | SSD busy (ms) | waited for reads (ms) | read time hidden by compute | layers that missed the deadline | read but unused (MB) | TPOT p50 / p95 (ms) |", "|---|---|---|---|---|---|---|"]
+    timed = [r for r in ab_rows("test-3.3")[1] if not r["INVALID_SWAP"]]
+    for a, n in (("none", "no prefetch"), ("early-6", "6 predicted experts, queued early")):
+        busy, wait = q(a, lambda r: r["overlap"]["ssd_busy_ms"]), q(a, lambda r: r["demand_wait_ms"] + r["prefetch_wait_ms"])
+        t = [float(np.median([r[k] for r in timed if r["arm"] == a])) for k in ("tpot_p50_ms", "tpot_p95_ms")]
+        L.append(f"| {n} | {busy:.1f} | {wait:.1f} | {100 * max(0, 1 - wait / busy):.0f}% | {q(a, lambda r: r['overlap']['layers_waited']):.0f} of 47 | {q(a, lambda r: r['prefetch']['wasted']) * 1.376256:.0f} | {t[0]:.0f} / {t[1]:.0f} |")
+    L += ["", "Most layers still wait for something, but for less: a layer's compute takes about 0.6 ms, the time of one or two reads. The slots for predicted reads take 17 MB.", ""]
+    return L
+
+
+def overlap() -> str:
+    src, tl = REPO_ROOT / "runs/h3_32k/timeline.events.jsonl", DATA / "overlap/timeline.json"
+    if src.exists():
+        tl.parent.mkdir(parents=True, exist_ok=True)
+        tl.write_text(json.dumps(extract_timeline(src), indent=0) + "\n")
+    t = json.loads(tl.read_text())
+    (REPO_ROOT / "reports/figures").mkdir(exist_ok=True)
+    (REPO_ROOT / "reports/figures/sprint3_overlap_timeline.svg").write_text(timeline_svg(t))
+    rows, heads = defaultdict(list), {}
+    for p in sorted((DATA / "prefill").glob("*.jsonl")):
+        heads[p.stem], rs = load(p)
+        for r in rs:
+            rows[(r["id"], p.stem.rsplit("-", 1)[0])].append(r)
+    h = heads["layer-1"]
+    ids = sorted({i for i, _ in rows}, key=lambda i: (rows[(i, "chunk")][0]["prompt_tokens"], i))
+    stage_gb = 2 * 256 * 1_376_256 / 1e9
+    L = ["# Sprint 3 — Overlapping reads with compute (S3.2, E12)", "",
+         f"Model `{h['model']['id']}` @ `{h['model']['revision'][:7]}` · git `{h['git']['sha'][:7]}` (working tree) · {h['hardware']['chip']}, "
+         f"{h['hardware']['memsize_bytes'] / 2**30:.0f} GB, macOS {h['hardware']['macos']} · raw data `reports/data/sprint3/prefill/`, `long_32k/`, `overlap/` · "
+         "generated by `python -m benchmarks.report_sprint3 overlap`.", "",
+         "While the GPU computes layer *l*, the SSD fills a second buffer with the experts of layer *l+1*. The Sprint 2 best configuration (3.3 GB TinyLFU, separate "
+         "phases, packed store, chunk-major prefill) is the baseline. AC power, 2 processes × 5 repeats per row.", "",
+         "| prompt | tokens | prefill | TTFT p50 / p95 (s) | SSD busy (s) | waited for reads (s) | read time hidden by compute | layers that missed the deadline | read but unused (GB) |",
+         "|---|---|---|---|---|---|---|---|---|"]
+    hidden = {}
+    for i in ids:
+        for o, name in ORDERS.items():
+            rs = rows[(i, o)]
+            q = [r["cache_stats"]["runtime"] for r in rs]
+            tt = [r["ttft_s"] for r in rs]
+            wait = np.median([a["prefill_io_wait_ns"] for a in q]) / 1e9
+            if o == "chunk":
+                mid = f"– | {wait:.2f} | – | – | 0"
+            else:
+                busy = np.median([a["stage_busy_ns"] for a in q]) / 1e9
+                hidden[(i, o)] = max(0.0, float(np.median([1 - a["prefill_io_wait_ns"] / a["stage_busy_ns"] for a in q])))
+                mid = (f"{busy:.2f} | {wait:.2f} | {100 * hidden[(i, o)]:.0f}% | {np.median([a['stage_layers_waited'] for a in q]):.0f} of 47 | "
+                       f"{np.median([a['stage_wasted_bytes'] for a in q]) / 1e9:.2f}")
+            L.append(f"| {i} | {rs[0]['prompt_tokens']} | {name} | {np.median(tt):.2f} / {np.percentile(tt, 95):.2f} | {mid} |")
+    big = [r for r in load(DATA / "long_32k/layer-fixed.jsonl")[1] if r["type"] == "turn" and r["turn"] == 1]
+    ch = [r for r in load(DATA / "long_32k/chunk.jsonl")[1] if r["type"] == "turn" and r["turn"] == 1]
+    m = lambda k: float(np.median([r[k] for r in big]))
+    L += [f"| 32k document | {big[0]['new_prompt_tokens']:,} | chunk-major (1 run) | {ch[0]['ttft_s']:.1f} | – | {ch[0]['prefill_io_wait_s']:.1f} | – | – | 0 |",
+          f"| 32k document | {big[0]['new_prompt_tokens']:,} | layer-major ({len(big)} runs) | {m('ttft_s'):.1f} | {m('stage_busy_s'):.2f} | {m('prefill_io_wait_s'):.2f} | "
+          f"{100 * (1 - m('prefill_io_wait_s') / m('stage_busy_s')):.1f}% | {m('stage_layers_waited'):.0f} of 47 | {m('stage_wasted_bytes') / 1e9:.2f} |", "",
+          "- *SSD busy*: time with at least one read running. Chunk-major prefill did not record it.",
+          "- *Missed the deadline*: when the router had chosen, at least one needed expert had not landed yet.",
+          f"- **Peak staging memory: {stage_gb:.2f} GB** (two buffers of 256 experts), the same for every prompt.",
+          f"- `INVALID_SWAP` rows: {sum(r['INVALID_SWAP'] for rs in rows.values() for r in rs) + sum(r['INVALID_SWAP'] for r in big + ch)}.", "",
+          "## One request, layer by layer", "", "![Timeline](figures/sprint3_overlap_timeline.svg)", ""]
+    T = t["layers"]
+    rd, wt = sum(r["read_busy"] for r in T), sum(r["wait_end"] - r["router_ready"] for r in T)
+    L += [f"`{t['request']}`, second repeat, with event recording on, from another session than the table. Per layer, the median read phase takes {np.median([r['read_busy'] for r in T]):.0f} ms, "
+          f"{np.median([r['router_ready'] - r['read_start'] for r in T if r['read_start'] is not None]):.0f} ms of which pass before the router has chosen, and the main thread then waits "
+          f"{np.median([r['wait_end'] - r['router_ready'] for r in T]):.0f} ms (sum over layers: {rd / 1e3:.2f} s reading, {wt / 1e3:.2f} s waiting). Raw per-layer times: `data/sprint3/overlap/timeline.json`.", "",
+          "## What it means", "",
+          f"- **How much is hidden depends on the prompt length.** At {rows[(ids[-1], 'layer')][0]['prompt_tokens']:,} tokens compute hides {100 * hidden[(ids[-1], 'layer')]:.0f}% of the read time and the SSD is the limit; "
+          "at 32k it hides practically all of it and the GPU is the limit.",
+          "- **Most of the speedup on long prompts is not overlap.** It comes from reading each expert once per prompt instead of once per chunk; the overlap hides part of what is left.",
+          "- **For prompts under 129 tokens overlap is off by default.** They use few experts per layer, so blind read-ahead wastes 0.6–1.0 GB per prompt.", "",
+          ]
+    L += overlap_decode()
+    return "\n".join(L)
+
+
+# ------------------------------------------------------------------------------------------------ adaptive budget (S3.5)
+# (directory under runs/, thresholds, workload size, what changed before this session)
 SESSIONS = [
     ("h3_adaptive", "1.5 / 2.5 / 4 GB", "available + 1 GB", "first version; the workload wrote its memory once and left it alone"),
     ("h3_adaptive_rerun_partial", "1.5 / 2.5 / 4 GB", "7.01 GB, all runs", "the workload rewrites its memory every second (interrupted halfway through fixed-2)"),
@@ -438,7 +575,121 @@ def adaptive() -> str:
     return "\n".join(L)
 
 
-REPORTS = {"adaptive": ("sprint3_adaptive.md", adaptive), "long-context": ("sprint3_long_context.md", long_context), "kv": ("sprint3_kv.md", kv)}
+AB = DATA / "activation_ab"
+
+
+def paired(rows: list[dict], arm: str, key: str = "tpot_mean_ms") -> tuple[float, float, float]:
+    """Mean difference to `none` for the same prompt and round, with a 95% bootstrap interval that resamples whole prompts. Pairs with a swap-flagged run are left out."""
+    by = {(r["arm"], r["round"], r["id"]): r for r in rows if not r["INVALID_SWAP"]}
+    d = defaultdict(list)
+    for (a, rnd, i), r in by.items():
+        if a == arm and ("none", rnd, i) in by:
+            d[i].append(r[key] - by["none", rnd, i][key])
+    v = [np.array(x) for x in d.values()]
+    rng = np.random.default_rng(0)
+    boot = [np.concatenate([v[j] for j in rng.integers(0, len(v), len(v))]).mean() for _ in range(2000)]
+    return float(np.concatenate(v).mean()), *map(float, np.percentile(boot, (2.5, 97.5)))
+
+
+def ab_rows(name: str) -> tuple[dict, list[dict]]:
+    head, *rows = (json.loads(x) for x in (AB / f"{name}.jsonl").read_text().splitlines())
+    return head, rows
+
+
+ARM = lambda a: "no prefetch" if a == "none" else "{}, {} experts{}".format(*a.split("-")[:2], f", cutoff {a.split('-')[2]}" if a.count("-") == 2 else "")
+
+
+def predictors() -> str:
+    d, sv = json.loads((DATA / "predictors.json").read_text()), json.loads((DATA / "predictor_savings.json").read_text())
+    off = json.loads((REPO_ROOT / "reports/data/sprint2_predictor_offline.json").read_text())["ladder"]
+    tests = {gb: ab_rows(f"test-{gb}") for gb in ("3.3", "8.3")}
+    h = tests["3.3"][0]
+    delta = {gb: paired(rs, "early-6") for gb, (_, rs) in tests.items()}
+    ok = {gb: [r for r in rs if not r["INVALID_SWAP"]] for gb, (_, rs) in tests.items()}
+    m = lambda rs, arm, f: [f(r) for r in rs if r["arm"] == arm]
+    p50 = {(gb, a): float(np.median(m(ok[gb], a, lambda r: r["tpot_p50_ms"]))) for gb in ok for a in ("none", "early-6")}
+    v = d["vs_P5"]["P6"]["8"]
+    run = {(r["cache_gb"], r["order"], r["predictor"]): r for r in sv["runs"]}
+    sav = run[3.3, "after", "P6"]["saving_ms_per_token"]
+    lat = d["latency"]
+    L = ["# Sprint 3 — Predicting experts from activations (S3.3, E10/E11)", "",
+         f"**Choice: P6, the activation predictor, built into the engine.** It finds {100 * d['test']['P6']['recall']['8']:.0f}% of the next layer's experts in 8 guesses; the best n-gram table finds "
+         f"{100 * d['test']['P5']['recall']['8']:.0f}%. On held-out prompts it lowers the time per token from {p50['3.3', 'none']:.0f} to {p50['3.3', 'early-6']:.0f} ms at a 3.3 GB cache and from "
+         f"{p50['8.3', 'none']:.0f} to {p50['8.3', 'early-6']:.0f} ms at 8.3 GB, with identical outputs.", "",
+         f"git `{h['git']['sha'][:7]}` + this commit's changes · Apple M4 Pro, 24 GB, macOS 27.0.1, AC power, GPU kept warm · raw data `reports/data/sprint3/predictors.json`, `predictor_savings.json`, `activation_ab/` · "
+         "generated by `python -m benchmarks.report_sprint3 predictors`.", "",
+         "## The predictor", "",
+         "When layer *l* has routed a token, the input of its router is at hand. Layer *l+1* adds only one attention and one expert output to it, so most of what the next router will see is already there.", "",
+         "- **Lens** (no training): run layer *l+1*'s own router on layer *l*'s input.",
+         f"- **P6:** the same, plus a linear correction per layer, fitted by ridge regression on {d['train_rows']['decode']:,} decode tokens (and, where validation preferred it, {d['train_rows']['prompt']:,} prompt tokens) of the 71 training requests. It takes a minute to fit.",
+         f"- **P7:** P6 combined with the trigram table P5 (weight {d['hybrid_weight']}, chosen on validation).", "",
+         "The first expert layer has no earlier one in the same token; it is predicted from the last layer of the previous token.", "",
+         "**This idea is not new.** Running the next router early is used by HOBBIT (2411.01433) and by Hugging Face's expert streaming (huggingface.co/blog/moe-expert-streaming, two layers ahead). Edge0 (2609.18063) trains a head per layer to predict the next "
+         "routing and then *uses the prediction as the routing*, which changes outputs and is repaired with a LoRA. Here the prediction only decides what to read early; the model's own router always decides what is computed.", "",
+         "## Accuracy on the 20 held-out requests", "",
+         f"{d['test']['P6']['predictions']:,} predictions of 6 experts out of 256, decode only, same split and counting as `sprint2_predictor_offline.md`.", "",
+         "| predictor | Recall@6 | @8 | @12 | @16 | Precision@6 | @8 | @12 | @16 | time per prediction (µs, p50 / p95) | memory (MB) |", "|---|---|---|---|---|---|---|---|---|---|---|"]
+    names = (("P1", "P1 popularity"), ("P5", "P5 trigram, best n-gram"), ("lens", "lens, untrained"), ("P6", "**P6 activations**"), ("P7", "P7 = P6 + P5"))
+    for k, n in names:
+        r = d["test"][k]
+        t = f"{lat[k]['p50_us']:.0f} / {lat[k]['p95_us']:.0f}" if k in lat else "as P6" if k == "lens" else "–"
+        mem = {"P5": d["bytes"]["P5"], "P6": d["bytes"]["P6"], "P7": d["bytes"]["P7"]}.get(k)
+        L.append(f"| {n} | " + " | ".join(f"{r['recall'][x]:.3f}" for x in ("6", "8", "12", "16")) + " | " + " | ".join(f"{r['precision'][x]:.3f}" for x in ("6", "8", "12", "16"))
+                 + f" | {t} | {f'{mem / 1e6:.0f}' if mem else '–'} |")
+    by = d["test"]["P6"]["recall8_by_layer"]
+    L += ["", "Times are for the CPU version, one prediction at a time. In the engine P6 is one extra 256 × 2048 product on the GPU, about 11 µs, in the evaluation the engine waits for anyway; "
+          f"stored as BF16 it needs {d['bytes']['P6_as_bf16'] / 1e6:.0f} MB and loses no recall on validation (0.907 either way). The lens needs no extra memory in principle.", "",
+          f"- **P6 against P5, Recall@8: {v[0]:+.3f}, 95% interval [{v[1]:+.3f}, {v[2]:+.3f}]** (resampling requests).",
+          f"- P7 adds {d['test']['P7']['recall']['8'] - d['test']['P6']['recall']['8']:+.3f} to P6 and costs {d['bytes']['P5'] / 1e6:.0f} MB more, so it is not used.",
+          f"- **Weak spots of P6:** the first expert layer ({by[0]:.2f}, predicted across tokens) and the second to last ({by[45]:.2f}). The other layers are between {min(x for i, x in enumerate(by) if i not in (0, 45)):.2f} and {max(by):.2f}.",
+          f"- Check of the data: the recorded inputs, put through each layer's own router, reproduce {100 * d['own_router_check']:.1f}% of the recorded choices (the rest is float32 against the model's BF16).", "",
+          "## Is it worth building? The gate", "",
+          "The plan asked for two things: a better Recall@8 than the best n-gram table, and a predicted saving above the 4–5 ms per token that prefetch had cost with the GPU kept warm. The saving comes from replaying the recorded routes through "
+          "the engine's cache with a simple timing model (`prefetch/savings.py`). It ignores the CPU cost of prefetching.", "",
+          "| predictor | 3.3 GB, submitted after the layer's own reads finish | 3.3 GB, submitted right behind them | 8.3 GB, after | 8.3 GB, right behind |", "|---|---|---|---|---|"]
+    for k, n in (("P4", "P4 bigrams (Sprint 2's choice)"), ("P5", "P5 trigram"), ("P6", "P6 activations"), ("P7", "P7"), ("oracle", "perfect prediction")):
+        L.append(f"| {n} | " + " | ".join(f"{run[g, o, k]['saving_ms_per_token']:.1f}" for g in (3.3, 8.3) for o in ("after", "early")) + " |")
+    L += ["", f"Predicted saving in ms per token, out of {run[3.3, 'after', 'P6']['baseline_wait_ms_per_token']:.0f} (3.3 GB) and {run[8.3, 'after', 'P6']['baseline_wait_ms_per_token']:.0f} ms (8.3 GB) spent waiting for reads. "
+          f"**Both conditions hold:** the interval above is clear of zero, and {sav:.1f} ms is more than 5 ms, even in the old submission order. The model also said that order matters, which led to the change below.", "",
+          "## In the engine", "",
+          "Two changes: P6 supplies the guesses, and the reads for layer *l+1* are queued right behind layer *l*'s own reads instead of after they finish. Reads that turn out useless and have not started are cancelled. A wrong or failed guess costs time, never correctness.", "",
+          "**Settings chosen on validation prompts** (6 prompts, 2 rounds, 3.3 GB, 64 tokens):", "",
+          "| setting | ms per token, mean | against no prefetch |", "|---|---|---|"]
+    rs = ab_rows("val")[1]
+    for a in dict.fromkeys(r["arm"] for r in rs):
+        L.append(f"| {ARM(a)} | {np.mean(m(rs, a, lambda r: r['tpot_mean_ms'])):.1f} | " + ("–" if a == "none" else f"{paired(rs, a)[0]:+.1f}") + " |")
+    L += ["", "*early* = queued right behind the layer's own reads, *after* = once those finished.", "",
+          f"**Good guesses alone do not help.** Submitted the old way, the same predictor makes decode slower ({paired(rs, 'after-4')[0]:+.1f} and {paired(rs, 'after-6')[0]:+.1f} ms). The timing model got this wrong: it had promised savings for that order too.", "",
+          "**Result on the held-out prompts** (all 20, 6 rounds, 64 tokens; each setting makes a full pass over the prompts, and the order reverses every round):", "",
+          "| cache | setting | TPOT p50 (ms) | TPOT p95 (ms) | TPOT mean (ms) | change, mean [95% interval] | waiting for own reads (ms) | waiting for late prefetches (ms) | own reads per token | prefetched per token | of which used | swap-flagged runs |",
+          "|---|---|---|---|---|---|---|---|---|---|---|---|"]
+    for gb, rs in ok.items():
+        for a in ("none", "early-6"):
+            q = lambda f: float(np.mean(m(rs, a, f)))
+            iss, used = q(lambda r: r["prefetch"]["issued"]), q(lambda r: r["prefetch"]["used"])
+            L.append(f"| {gb} GB | {ARM(a)} | {p50[gb, a]:.1f} | {np.median(m(rs, a, lambda r: r['tpot_p95_ms'])):.1f} | {q(lambda r: r['tpot_mean_ms']):.1f} | " +
+                     ("–" if a == "none" else f"**{delta[gb][0]:+.1f} [{delta[gb][1]:+.1f}, {delta[gb][2]:+.1f}]**") +
+                     f" | {q(lambda r: r['demand_wait_ms']):.1f} | {q(lambda r: r['prefetch_wait_ms']):.1f} | {q(lambda r: r['demand_reads']):.0f} | {iss:.0f} | " + (f"{100 * used / iss:.0f}%" if iss else "–") +
+                     f" | {sum(r['INVALID_SWAP'] for r in tests[gb][1] if r['arm'] == a)} |")
+    base = {(gb, r["round"], r["id"]): r["tpot_mean_ms"] for gb in ok for r in ok[gb] if r["arm"] == "none"}
+    pairs = {gb: [r["tpot_mean_ms"] - base[gb, r["round"], r["id"]] for r in ok[gb] if r["arm"] == "early-6" and (gb, r["round"], r["id"]) in base] for gb in ok}
+    L += ["", "TPOT p50 and p95 are medians over runs of each run's own percentile. Swap-flagged runs are left out of all timings. Every run's expert choices and weights were compared with the recorded traces: all identical.", "",
+          f"- Prefetch was slower than none in {sum(x > 0 for x in pairs['3.3'])} of {len(pairs['3.3'])} pairs at 3.3 GB and in {sum(x > 0 for x in pairs['8.3'])} of {len(pairs['8.3'])} at 8.3 GB.",
+          f"- The timing model had predicted {run[3.3, 'early', 'P6']['saving_ms_per_token']:.0f} and {run[8.3, 'early', 'P6']['saving_ms_per_token']:.0f} ms saved (over 128 tokens per request; the runs here have 64).",
+          "- The predictor's maps (48 MB) and 12 read slots (17 MB) come on top of the cache size and were allocated in both arms.", "",
+          "## Not established", "",
+          "- One machine and one model. On battery (GPU not kept warm) this predictor was not measured.",
+          "- The untrained lens was not run in the engine. It is the simpler option if the trained maps are not available.",
+          "- The adaptive budget (S3.5) was measured without prefetch. Together they are covered by a correctness test on the tiny model only.",
+          "- Whether an n-gram table would also gain from early submission. The timing model says so, but it was not run.", "",
+          "## An excluded session", "",
+          "The first version of this benchmark switched the setting after every run of a prompt. Whichever setting ran second found the experts the first had just loaded (23 instead of 55 to fetch per token at 8.3 GB), and with five rounds that was "
+          "prefetch more often. It showed up as prefetch being slower in exactly the 40 of 100 pairs in which it went first. The benchmark was changed and everything repeated, including the choice of settings; the numbers above are the repeat. "
+          "The excluded data is in `activation_ab/excluded_order_effect/`.", ""]
+    return "\n".join(L)
+
+
+REPORTS = {"predictors": ("sprint3_predictors.md", predictors), "adaptive": ("sprint3_adaptive.md", adaptive), "long-context": ("sprint3_long_context.md", long_context), "kv": ("sprint3_kv.md", kv), "overlap": ("sprint3_overlap.md", overlap)}
 
 
 def main() -> None:

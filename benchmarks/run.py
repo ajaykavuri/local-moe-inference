@@ -49,7 +49,7 @@ def main() -> None:
     ap.add_argument("--phase-mode", choices=("shared", "separate"), default="shared")
     ap.add_argument("--allocation", choices=("global", "per_layer"), default="global")
     ap.add_argument("--ring-slots", type=int, default=256)
-    ap.add_argument("--prefetch", default="none", choices=("none", "unigram", "spatial", "temporal", "combined", "trigram"))
+    ap.add_argument("--prefetch", default="none", choices=("none", "unigram", "spatial", "temporal", "combined", "trigram", "activation"))
     ap.add_argument("--prefetch-m", type=int, default=8)
     ap.add_argument("--prefetch-slots", type=int, help="default 2 x prefetch-m")
     ap.add_argument("--prefetch-min-score", default="tuned",
@@ -198,11 +198,15 @@ def cached_engine_kwargs(a, spec, manifest) -> dict:
             from common.sysinfo import REPO_ROOT
 
             t = json.loads((REPO_ROOT / "configs/prefetch_tuned.json").read_text())["tiers"]
-            kw["prefetch_min_score"] = float(t[a.prefetch]["min_score"])
+            kw["prefetch_min_score"] = float(t[a.prefetch]["min_score"]) if a.prefetch in t else -float("inf")
         else:
             kw["prefetch_min_score"] = float(a.prefetch_min_score)
         a.prefetch_min_score_resolved = kw["prefetch_min_score"]
-    if a.prefetch != "none":
+    if a.prefetch == "activation":
+        from prefetch.activation import EnginePredictor
+
+        kw["predictor"], kw["predictor_desc"] = EnginePredictor.load(ACTIVATION_MAPS), {"tier": "activation", "trained_on": "train split"}
+    elif a.prefetch != "none":
         kw["predictor"], kw["predictor_desc"] = trained_predictor(a.config, a.prefetch, spec)
     if a.packed:
         from storage.packer.pack import PackedStore, default_out
@@ -212,6 +216,9 @@ def cached_engine_kwargs(a, spec, manifest) -> dict:
     pd = kw.pop("predictor_desc", None)
     kw["predictor_desc"] = pd
     return kw
+
+
+ACTIVATION_MAPS = Path(__file__).resolve().parent.parent / "runs/activation_maps.npz"       # written by prefetch.activation_eval
 
 
 def tuned_policy_kw(policy: str, budget_gb: float) -> dict:

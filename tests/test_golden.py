@@ -96,6 +96,9 @@ CACHED = {
     # S3.1 / S3.10: layer-major prefill, double-buffered reads, read-ahead for every prompt length
     "3gb-layer-major-prefill-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch=None,
                                            prefill_order="layer", prefill_ahead_min_tokens=0),
+    # S3.3: reads submitted early from the activation predictor, on top of layer-major prefill
+    "3gb-activation-prefetch-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="activation",
+                                           prefill_order="layer", prefill_ahead_min_tokens=129),
     # S3.5: the adaptive budget, driven by a scripted memory reading so that the cache grows and shrinks every few tokens whatever
     # the machine's real state is (resizes happen between decode steps and before prompts)
     "adaptive-scripted-resizes-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch=None,
@@ -118,7 +121,14 @@ def cached_engine(request, real_spec, real_manifest):
         if not (d / "manifest.json").exists():
             pytest.skip("packed store not built (python -m storage.packer.pack)")
         kw["store"] = PackedStore(d, ckpt_path=real_spec.path, nocache=True)
-    if c["prefetch"]:
+    if c["prefetch"] == "activation":
+        from benchmarks.run import ACTIVATION_MAPS
+        from prefetch.activation import EnginePredictor
+
+        if not ACTIVATION_MAPS.exists():
+            pytest.skip("predictor not trained (python -m traces.router_inputs, then python -m prefetch.activation_eval)")
+        kw["predictor"] = EnginePredictor.load(ACTIVATION_MAPS)
+    elif c["prefetch"]:
         kw["predictor"], _ = trained_predictor(CONFIG, c["prefetch"], real_spec)
     kw["prefill_order"] = c.get("prefill_order", "chunk")     # the Sprint 2 configurations keep covering the chunk order
     if kw["prefill_order"] == "layer":

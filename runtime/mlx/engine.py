@@ -50,7 +50,7 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
                  prefetch_m: int = 8, io_workers: int = 16, store=None, record_events: bool = False,
                  overlap: bool = True, prefetch_min_score: float = 0.0, wait_mode: str = "auto",
                  prefill_order: str | None = None, prefill_hot=None, prefill_ahead_min_tokens: int | None = None,
-                 kv=None) -> Engine:
+                 kv=None, prefetch_early: bool | None = None) -> Engine:
     """mlx_cache_limit: cap on MLX's freed-buffer cache in offload modes. Slot tensors have a
     different size on nearly every call, so uncapped the allocator cache grows ~0.25 GB per MoE
     layer during prefill (measured: 8 GiB by layer 28 of one 512-token chunk); 512 MiB keeps a
@@ -96,7 +96,8 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
                 cache_cfg = replace(cache_cfg, ring_slots=min(cache_cfg.ring_slots, 8 * spec.top_k))
             eng.runtime = CacheRuntime(spec, eng.store, cache_cfg, eng.phase, predictor=predictor,
                                        prefetch_m=prefetch_m, io_workers=io_workers, record_events=record_events,
-                                       overlap=overlap, min_score=prefetch_min_score, wait_mode=wait_mode)
+                                       overlap=overlap, min_score=prefetch_min_score, wait_mode=wait_mode,
+                                       prefetch_early=prefetch_early)
             if prefill_order == "layer":
                 from runtime.mlx.prefill import LayerMajorPrefill
 

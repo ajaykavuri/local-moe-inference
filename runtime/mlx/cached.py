@@ -145,7 +145,9 @@ class CacheRuntime:
 
     def __init__(self, spec, store, cfg: CacheConfig, phase_ref: dict, *, predictor=None, prefetch_m: int = 8,
                  io_workers: int = 16, record_events: bool = False, overlap: bool = True,
-                 min_score: float = 0.0, wait_mode: str = "auto"):
+                 min_score: float = 0.0, wait_mode: str = "auto", prefetch_early: bool | None = None):
+        """prefetch_early: predict and submit the next layer's reads right behind this layer's demand reads, instead of after they
+        finished. Default: on for the activation predictor, off for the n-gram tables (as measured in Sprint 2)."""
         from storage.io.aio import IOPool
 
         if prefetch_m > 0 and predictor is not None and cfg.prefetch_slots < prefetch_m:
@@ -163,6 +165,8 @@ class CacheRuntime:
         self.io = IOPool(store, self.pool.host, workers=io_workers)
         self.predictor = predictor
         self.M = prefetch_m if predictor is not None else 0
+        self.from_x = getattr(predictor, "from_activations", False)      # predicts from the router input, not from past routes
+        self.early = self.from_x if prefetch_early is None else prefetch_early
         self.stats = CacheStats()
         self.pending: dict[int, object] = {}     # key -> Future of an in-flight prefetch
         self.read_log: list = [] if record_events else None
@@ -179,13 +183,13 @@ class CacheRuntime:
 
     # ------------------------------------------------------------------ waiting for reads
     def _resolve_wait_mode(self) -> None:
-        """Per request: "auto" keeps the GPU warm on AC power and sleeps on battery. With the GPU warm, prefetch
-        slowed decode down at both cache sizes tested, so "auto" also turns prefetch off then. An explicit "warm" or "block"
-        leaves prefetch as configured."""
+        """Per request: "auto" keeps the GPU warm on AC power and sleeps on battery. With the GPU warm, n-gram prefetch
+        slowed decode down at both cache sizes tested, so "auto" also turns that off then; prefetch from activations stays on
+        (reports/sprint3_predictors.md). An explicit "warm" or "block" leaves prefetch as configured."""
         from common.sysinfo import on_ac_power
 
         self.active_wait = self.wait_mode if self.wait_mode != "auto" else ("warm" if on_ac_power() else "block")
-        self.prefetch_on = self.M > 0 and not (self.wait_mode == "auto" and self.active_wait == "warm")
+        self.prefetch_on = self.M > 0 and (self.from_x or not (self.wait_mode == "auto" and self.active_wait == "warm"))
 
     def wait(self, futs) -> None:
         """Decode only: while reads are in flight, optionally keep the GPU busy with tiny throwaway kernels.
@@ -301,10 +305,16 @@ class CacheRuntime:
                 self.cache.prefetch_cancel(l, e)
                 self._finish_prefetch(k, fut, False)
 
-    def _predict_next(self, pos: int, routes: np.ndarray):
+    def _next(self, pos: int) -> int:
+        return pos + 1 if pos + 1 < len(self.moe) else 0        # after the last layer: layer 0 of the next token
+
+    def _predict_next(self, pos: int, routes: np.ndarray, logits=None):
         """After layer `pos` of the current decode token routed: predict + prefetch the next MoE
         layer (or layer 0 of the next token after the last layer)."""
         p = self.predictor
+        if self.from_x:
+            t = self._next(pos)
+            return self._issue_prefetch(t, p.score(t, np.array(logits)))
         L = len(self.moe)
         self.cur[pos] = routes
         if pos + 1 < L:
@@ -327,6 +337,10 @@ class CacheRuntime:
         layer = mod.layer
         phase = self.phase.get("phase", "decode")
         t0 = time.perf_counter_ns()
+        ahead = self.prefetch_on and phase == "decode"
+        logits = self.predictor.logits(self._next(self.pos[layer]), x) if ahead and self.from_x else None
+        if logits is not None:
+            mx.eval(indices, logits)                  # one evaluation: the prediction does not add a sync
         ids = np.array(indices)                       # sync: GPU finished everything up to this router
         st.sync_ns += time.perf_counter_ns() - t0
         self._reap()
@@ -342,8 +356,14 @@ class CacheRuntime:
         t_sync_end = time.perf_counter_ns()
         ph["sync_ns"] += t_sync_end - t0
 
+        if self.pending:                              # queued reads this layer turned out not to need: out of the way first
+            self._cancel_stale(layer, set(int(e) for e in uniq))
+        early_futs = []
+        if ahead and self.early:
+            early_futs = [self.io.submit(layer, e, s, "demand") for e, s in plan.reads]
+            self._predict_next(self.pos[layer], ids.reshape(-1).astype(np.int64), logits)
         # experts whose prefetch is still in flight: wait (never read twice); demand-read on failure
-        reads = list(plan.reads)
+        reads = [] if early_futs else list(plan.reads)
         if plan.waits:
             tw = time.perf_counter_ns()
             slot_of = dict(zip(plan.experts, plan.slots))
@@ -364,9 +384,10 @@ class CacheRuntime:
                     reads.append((e, slot_of[e]))
             st.prefetch_wait_ns += time.perf_counter_ns() - tw
             ph["prefetch_wait_ns"] += time.perf_counter_ns() - tw
-        if reads:
+        if reads or early_futs:
             tr = time.perf_counter_ns()
-            res = self.io.read_now([(layer, e, s) for e, s in reads], "demand", wait=self.wait)
+            futs = early_futs + [self.io.submit(layer, e, s, "demand") for e, s in reads]
+            res = self.io.gather(futs, wait=self.wait)
             st.io_wait_ns += time.perf_counter_ns() - tr
             ph["io_wait_ns"] += time.perf_counter_ns() - tr
             st.demand_reads += len(res)
@@ -375,11 +396,9 @@ class CacheRuntime:
                 st.bytes_read += r.nbytes
             if self.read_log is not None:
                 self.read_log.extend(res)
-        if self.pending:
-            self._cancel_stale(layer, set(int(e) for e in uniq))
         if self.events is not None:   # per-call timeline record (S2.7 I/O timeline)
             self.events.append((t0, -1, "call", layer * self.E, phase, t_sync_end, time.perf_counter_ns(),
-                                len(uniq), len(reads), len(plan.waits)))
+                                len(uniq), len(early_futs) + len(reads), len(plan.waits)))
         out = self._compute(mod, x, ids, plan, args, kwargs)
         if self.overlap and phase == "decode":
             # Launch this layer's expert kernels now; the host then predicts / submits next-layer reads (or
@@ -387,8 +406,9 @@ class CacheRuntime:
             # pinned until the next sync. Applied with AND without a predictor, so that prefetch is
             # compared against a baseline that differs only in prefetching.
             mx.async_eval(out)
-        if self.prefetch_on and phase == "decode":
-            self._predict_next(self.pos[layer], ids.reshape(-1).astype(np.int64))
+        if ahead:
+            if not self.early:
+                self._predict_next(self.pos[layer], ids.reshape(-1).astype(np.int64), logits)
         elif phase == "prefill":
             # temporal context for the first decode token: the prompt's last (two) routed rows
             self.note_prompt_routes(self.pos[layer], ids)
