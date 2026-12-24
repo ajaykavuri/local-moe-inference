@@ -128,7 +128,13 @@ def test_pinned_experts_are_never_evicted_or_moved(ops, policy, mode, alloc, cap
     for op in ops:
         snapshot = {k: c.where[k][1] for k in c.pins}
         if op[0] == "access":
-            plan = c.access(op[1], op[2], op[3])
+            new = {c.key(op[1], e) for e in op[2]}
+            try:
+                plan = c.access(op[1], op[2], op[3])
+            except CacheCapacityError:
+                # legitimate only when unreleased calls pin more experts than the ring holds (the engine releases every call)
+                assert len(set(c.pins) | new) > 24
+                return
             assert len(set(plan.slots)) == len(plan.slots)
             for e in plan.waits:      # complete in-flight prefetches the call waits on
                 c.prefetch_done(op[1], e)

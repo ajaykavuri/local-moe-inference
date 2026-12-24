@@ -150,6 +150,12 @@ class StageBuffers:
                 self.release(b)
         self.src.resident = {}
 
+    def unload(self) -> int:
+        """Between prompts: free the buffers' memory (0.70 GB for Flint). The next prompt allocates them again. Returns the bytes freed."""
+        if self.state != ["free", "free"] or any(self.futs):
+            raise RuntimeError(f"stage buffers are in use: {self.state}")
+        return self.pool.unload()
+
     def close(self) -> None:
         self.reset()
         self.io.close()
@@ -179,6 +185,7 @@ class LayerMajorPrefill:
         self.order = np.argsort(-hot, axis=1, kind="stable")
         self.ahead_min_tokens = ahead_min_tokens
         self.max_queued = max_queued
+        self.lean = False       # one buffer instead of two: half the memory, no overlap of reads with compute, same outputs
 
     def reset(self) -> None:
         self.stage.reset()
@@ -194,12 +201,14 @@ class LayerMajorPrefill:
         from mlx_vlm.models.base import create_attention_mask
 
         rt, stage, model = self.rt, self.stage, lm.model
+        lean = self.lean
+        stage.pool.load((1 if lean else 2) * rt.E)    # no-op unless the memory manager took the idle buffers or changed `lean`
         st = rt.stats
         ph = st.per_phase.setdefault("prefill", {"calls": 0, "experts": 0, "reads": 0, "sync_ns": 0, "io_wait_ns": 0,
                                                  "prefetch_wait_ns": 0})
         cst = rt.cache.stats["prefill"]
         stage.src.resident = {k: slot for k, (_, slot) in rt.cache.where.items() if k not in rt.cache.inflight}
-        ahead = len(prompt_ids) >= self.ahead_min_tokens
+        ahead = len(prompt_ids) >= self.ahead_min_tokens and not lean
         starts = list(range(0, len(prompt_ids), chunk))
         xs = [model.embed_tokens(mx.array([prompt_ids[s : s + chunk]])) for s in starts]
         C, n_layers = len(xs), len(model.layers)
@@ -291,7 +300,7 @@ class LayerMajorPrefill:
                 mx.async_eval(xs[c])
                 if c >= self.max_queued and c - self.max_queued in todo:
                     mx.eval(xs[c - self.max_queued])
-            used, b = b, 1 - b
+            used, b = b, b if lean else 1 - b         # lean: free again after the next layer's router readback, just above
 
         h = [model.norm(x) for x in xs] if all_hidden else model.norm(xs[-1])
         mx.eval(h, [c.state for c in kv])

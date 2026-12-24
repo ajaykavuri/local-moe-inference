@@ -96,6 +96,10 @@ CACHED = {
     # S3.1 / S3.10: layer-major prefill, double-buffered reads, read-ahead for every prompt length
     "3gb-layer-major-prefill-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch=None,
                                            prefill_order="layer", prefill_ahead_min_tokens=0),
+    # S3.5: the adaptive budget, driven by a scripted memory reading so that the cache grows and shrinks every few tokens whatever
+    # the machine's real state is (resizes happen between decode steps and before prompts)
+    "adaptive-scripted-resizes-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch=None,
+                                             prefill_order="layer", prefill_ahead_min_tokens=129, scripted_budget=True),
 }
 
 
@@ -125,9 +129,29 @@ def cached_engine(request, real_spec, real_manifest):
                       prefetch_slots=16 if c["prefetch"] else 0)
     # nocache: reading through the OS file cache grows it by GBs next to a wired multi-GB pool (H2.1 saw swap grow here)
     eng = build_engine(real_spec, "cached", real_manifest, nocache=True, cache_cfg=cfg, prefetch_m=8, wait_mode="warm", **kw)
+    if c.get("scripted_budget"):
+        from runtime.mlx.budget import BudgetConfig, BudgetManager
+
+        eng.budget = BudgetManager(eng, BudgetConfig(min_bytes=int(1.0e9), max_bytes=int(4.0e9), grow_after_s=0, cooldown_s=0),
+                                   probe=_ScriptedMemory(), clock=_ScriptedMemory.clock)
     eng.golden_cfg = c
     yield eng
     close_engine(eng)
+
+
+class _ScriptedMemory:
+    """Available memory alternates between "short" and "plenty" every 7 ticks: the cache shrinks and grows over and over."""
+
+    ticks = 0
+
+    def __call__(self):
+        _ScriptedMemory.ticks += 1
+        avail = 0.5e9 if (self.ticks // 7) % 2 == 0 else 9e9
+        return {"available": avail, "pressure": 1, "swap_used": 0, "kernel_free_pct": 50, "footprint": 0}
+
+    @staticmethod
+    def clock():
+        return float(_ScriptedMemory.ticks)
 
 
 @pytest.mark.parametrize("rid", _ids())
@@ -135,7 +159,7 @@ def test_cached_matches_golden(cached_engine, meta, rid):
     from runtime.mlx.engine import generate
 
     c = cached_engine.golden_cfg
-    limit = int((c["budget_gb"] * 1e9 + 300 * 1.4e6) + 4 * 2**30)
+    limit = int((max(c["budget_gb"], 4.0 if c.get("scripted_budget") else 0) * 1e9 + 300 * 1.4e6) + 4 * 2**30)
     g = load_golden(GDIR / f"{rid}.npz")
     with MemWatch(max_footprint=limit, max_swap_growth=2**30) as w:
         out = generate(cached_engine, g["prompt_ids"].tolist(), meta["max_new_tokens"],
@@ -144,4 +168,7 @@ def test_cached_matches_golden(cached_engine, meta, rid):
     assert not errs, errs
     rt = cached_engine.runtime
     assert not rt.cache.pins and not rt.pending
+    if c.get("scripted_budget"):
+        assert rt.stats.resizes > 0
+        assert 1.0e9 - rt.pool.expert_nbytes <= rt.cfg.capacity_slots * rt.pool.expert_nbytes <= 4.0e9
     assert w.summary().peak_footprint <= limit

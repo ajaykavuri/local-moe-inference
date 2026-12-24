@@ -65,6 +65,55 @@ class SlotPool:
         a = self.arrays[role]
         return a.view(mx.bfloat16) if role in self.bf16 else a
 
+    def _views(self) -> None:
+        for r, a in self.arrays.items():
+            self.host[r] = h = np.asarray(a)
+            if not (h.flags.writeable and not h.flags.owndata):
+                raise RuntimeError(f"pool tensor {r} is not exposed as a writable zero-copy view")
+
+    def resize(self, n_slots: int) -> None:
+        """FREE the old tensors, then allocate tensors of `n_slots` rows (contents undefined: the caller re-reads what it keeps).
+        Growing and shrinking alike never hold the old and the new pool at once: a copy would briefly need both, ~12 GB to grow from
+        4 to 8.3 GB, which is the spike an adaptive budget exists to avoid (it tripped the golden test's watchdog). The `arrays` and
+        `host` dicts are updated in place, so the I/O pools that write through them follow. Nothing may be in flight."""
+        if n_slots != self.n_slots:
+            shapes = {r: (self.arrays[r].shape[1:], self.arrays[r].dtype) for r in self.roles}
+            for r in self.roles:
+                self.host[r] = self.arrays[r] = None
+            mx.clear_cache()
+            for r in self.roles:
+                self.arrays[r] = mx.zeros((n_slots, *shapes[r][0]), dtype=shapes[r][1])
+            mx.eval(list(self.arrays.values()))
+        self._views()
+        mx.clear_cache()
+        self.n_slots = n_slots
+        self.nbytes = self.expert_nbytes * n_slots
+
+    def unload(self) -> int:
+        """Give the memory back until `load`. Contents are lost; nothing may be in flight or read by the GPU. Returns the bytes freed."""
+        freed = self.nbytes
+        if freed:
+            self._shapes = {r: (a.shape, a.dtype) for r, a in self.arrays.items()}
+            for r in self.roles:
+                self.host[r] = self.arrays[r] = None
+            mx.clear_cache()
+            self.nbytes = 0
+        return freed
+
+    def load(self, n_slots: int | None = None) -> None:
+        """Undo `unload`, with `n_slots` rows if given (contents undefined). No-op if already loaded at that size. The `host` dict is
+        updated in place, so I/O pools that write through it follow."""
+        n_slots = self.n_slots if n_slots is None else n_slots
+        if self.nbytes and n_slots != self.n_slots:
+            self.unload()
+        if not self.nbytes:
+            self.n_slots = n_slots
+            for r, (shape, dtype) in self._shapes.items():
+                self.arrays[r] = mx.zeros((n_slots, *shape[1:]), dtype=dtype)
+            mx.eval(list(self.arrays.values()))
+            self._views()
+            self.nbytes = self.expert_nbytes * self.n_slots
+
 
 @dataclass
 class CacheStats:
@@ -78,6 +127,9 @@ class CacheStats:
     prefetch_wait_ns: int = 0      # main thread blocked on in-flight prefetches it needed
     compact_calls: int = 0         # sorted-path calls that gathered a compact copy
     pool_calls: int = 0            # calls computed straight from the pool (no weight copy)
+    resizes: int = 0               # adaptive budget: cache size changes
+    restore_reads: int = 0         # ... experts re-read from SSD after a shrink
+    resize_ns: int = 0             # ... time spent resizing (main thread blocked)
     stage_wasted_bytes: int = 0    # layer-major prefill: read ahead, then not selected by the router
     stage_busy_ns: int = 0         # ... time with at least one SSD read in flight (union of the reads)
     stage_layers: int = 0          # ... MoE layers processed
@@ -179,6 +231,30 @@ class CacheRuntime:
     def close(self) -> None:
         self._drain()
         self.io.close()
+
+    def resize(self, capacity_slots: int) -> dict:
+        """Change the expert cache to `capacity_slots`, between two steps of generation. The pool is freed and reallocated, and the
+        experts that stay are re-read from SSD (~0.2 s per GB kept), so memory never holds two pools. Waits for every read first, so no read writes into a slot that moves. Waiting for the GPU is
+        defensive: today's callers resize right after a token or a request was fully evaluated, and MLX keeps a replaced tensor alive
+        while a queued kernel still uses it (a test that drops the wait cannot tell, which is why this says so here)."""
+        t0 = time.perf_counter_ns()
+        mx.synchronize()
+        self._drain()
+        self.cache.release()
+        old = self.cfg.capacity_slots
+        keep = self.cache.resize(capacity_slots)
+        self.pool.resize(self.cfg.total_slots)
+        restored = 0
+        if capacity_slots != old:
+            items = [(*divmod(k, self.E), slot) for k, (_, slot) in self.cache.where.items()]
+            for r in self.io.read_now(items, "demand"):
+                self.stats.bytes_read += r.nbytes
+            restored = len(items)
+        dt = time.perf_counter_ns() - t0
+        self.stats.resizes += 1
+        self.stats.restore_reads += restored
+        self.stats.resize_ns += dt
+        return {"old_slots": old, "new_slots": capacity_slots, "kept": len(keep), "restored": restored, "ms": dt / 1e6}
 
     # ------------------------------------------------------------------ prefetch bookkeeping
     def _finish_prefetch(self, k, fut, ok):

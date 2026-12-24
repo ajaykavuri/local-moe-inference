@@ -68,8 +68,9 @@ def memory_split(eng, kv_bytes: int, peak_footprint: int) -> dict:
     """Peak process footprint by category (spec §5.1). `runtime` is what is left: working memory, buffers, Python."""
     from mlx.utils import tree_flatten
 
+    stage = eng.prefiller.stage.pool if eng.prefiller else None      # its full size: the peak falls into prefill, whatever the budget manager freed later
     d = {"kv": int(kv_bytes), "expert_pool": eng.runtime.pool.nbytes,
-         "expert_stage": eng.prefiller.stage.pool.nbytes if eng.prefiller else 0,
+         "expert_stage": stage.expert_nbytes * stage.n_slots if stage else 0,
          "non_expert_weights": int(sum(a.nbytes for _, a in tree_flatten(eng.lm.parameters())))}
     d["runtime"] = int(peak_footprint) - sum(d.values())
     d["peak_footprint"] = int(peak_footprint)
@@ -152,11 +153,16 @@ def cmd_run(a, spec, cfg, case, tok) -> None:
     a.events, a.no_early_start, a.io_workers, a.prefill_ahead_min_tokens = False, False, 16, None
     kw = cached_engine_kwargs(a, spec, None)
     kw.pop("predictor_desc")
-    limit = a.budget_gb * 1e9 / 2**30 + 8.0 if a.max_footprint_gb is None else a.max_footprint_gb
+    top_gb = max(a.budget_gb, 8.3) if a.adaptive else a.budget_gb        # the adaptive budget may grow the cache to 8.3 GB
+    limit = top_gb * 1e9 / 2**30 + 8.0 if a.max_footprint_gb is None else a.max_footprint_gb
     guard = {"max_footprint": int(limit * 2**30), "max_swap_growth": 2**30}
     manifest = json.loads(manifest_path_from_config(a.config).read_text())
     with MemWatch(**guard):
         eng = build_engine(spec, "cached", manifest, kv=a.kv, **kw)
+    if a.adaptive:
+        from runtime.mlx.budget import BudgetConfig, BudgetManager
+
+        eng.budget = BudgetManager(eng, BudgetConfig())
     out = Path(a.out)
     out.parent.mkdir(parents=True, exist_ok=True)
     chunk = cfg["runtime"]["prefill_chunk"]
@@ -174,7 +180,8 @@ def cmd_run(a, spec, cfg, case, tok) -> None:
                   f"swapΔ={r['mem']['swap_delta'] / 2**20:+.0f}MB", flush=True)
         for rep in range(a.repeats):
             for r in run_session(eng, tok, case, ref, max_new=a.max_new, chunk=chunk, guard=guard):
-                r = {"type": "turn", "repeat": rep, "prefill_order": a.prefill_order, "budget_gb": a.budget_gb, "kv": a.kv, **r}
+                r = {"type": "turn", "repeat": rep, "prefill_order": a.prefill_order, "budget_gb": a.budget_gb, "kv": a.kv,
+                     "adaptive": a.adaptive, "cache_bytes_now": eng.runtime.cfg.capacity_slots * eng.runtime.pool.expert_nbytes, **r}
                 f.write(json.dumps(r) + "\n")
                 f.flush()
                 ag = r["agreement"]
@@ -182,6 +189,8 @@ def cmd_run(a, spec, cfg, case, tok) -> None:
                       f"ssd={r['prefill_ssd_bytes'] / 1e9:.1f}+{r['decode_ssd_bytes'] / 1e9:.1f}GB peak={r['mem']['peak_footprint'] / 2**30:.2f}GiB "
                       f"kv={r['memory_split']['kv'] / 1e9:.2f}GB swapΔ={r['mem']['swap_delta'] / 2**20:+.0f}MB answer={'ok' if r['answer_found'] else 'WRONG'}"
                       + (f" ref={ag}" if ag else "") + ("  INVALID_SWAP" if r["INVALID_SWAP"] else ""), flush=True)
+    if eng.budget is not None:
+        out.with_suffix(".budget.jsonl").write_text("".join(json.dumps(e) + "\n" for e in eng.budget.log))
     close_engine(eng)
 
 
@@ -202,6 +211,7 @@ def main() -> None:
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--max-new", type=int, default=384, help="per turn; the model thinks before it answers")
     ap.add_argument("--kv", default="bf16", help="KV format (runtime/mlx/kv.py); anything else is lossy, so the reference check is skipped")
+    ap.add_argument("--adaptive", action="store_true", help="adaptive expert-cache budget (runtime/mlx/budget.py), default thresholds")
     ap.add_argument("--no-check", action="store_true", help="skip the untimed full comparison with the reference")
     ap.add_argument("--out")
     a = ap.parse_args()

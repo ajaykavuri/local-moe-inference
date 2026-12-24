@@ -232,6 +232,27 @@ def make_kv(lm, cfg: KVConfig | str | None = None) -> list:
     return out
 
 
+def compress_in_place(lm, caches: list, cfg) -> dict:
+    """Last resort of the adaptive budget: re-store the full-attention KV of a running conversation in `cfg`'s format, one layer at a
+    time, replacing the list entries. One-way: the lost precision does not come back. Sliding-window layers are left alone."""
+    cfg = resolve(cfg)
+    before, n = kv_nbytes(caches), 0
+    for i, (layer, c) in enumerate(zip(lm.model.layers, caches)):
+        a = layer.self_attn
+        if type(c) is not KVCache or c.keys is None or (cfg.full_k is None and cfg.full_v is None):
+            continue
+        install_attention()
+        nc = CompressedKVCache().set_codecs(make_codec(cfg.full_k, a.head_dim), make_codec(cfg.full_v, a.head_dim), KVCache())
+        k, v = c.state
+        nc.update_and_fetch(k, v)
+        mx.eval(nc.state)
+        caches[i] = nc
+        del c, k, v
+        n += 1
+    mx.clear_cache()
+    return {"layers": n, "kv_before": before, "kv_after": kv_nbytes(caches)}
+
+
 def kv_nbytes(caches: list) -> int:
     """Bytes of the stored context, metadata included, unused capacity excluded."""
     return int(sum(a.nbytes for c in caches for a in c.state if a is not None))

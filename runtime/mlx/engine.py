@@ -11,7 +11,7 @@ Modes:
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import mlx.core as mx
 import numpy as np
@@ -37,6 +37,7 @@ class Engine:
     prev_wired_limit: int | None = None
     runtime: object | None = None      # CacheRuntime in "cached" mode
     kv: object | None = None           # KVConfig: how attention keys/values are stored (None = BF16, exact)
+    budget: object | None = None       # BudgetManager (runtime/mlx/budget.py): adaptive expert-cache size
     prefiller: object | None = None    # LayerMajorPrefill when prefill_order == "layer"
 
 
@@ -89,6 +90,10 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
 
             if cache_cfg is None:
                 raise ValueError("cached mode needs cache_cfg (cache.manager.CacheConfig)")
+            if prefill_order == "layer":
+                # The ring staged whole prefill calls (up to 256 experts) in chunk order. Layer-major prefill has its own buffers, so
+                # the ring only holds experts of single decode calls that the cache did not admit: 48 slots, not 256, saves 0.29 GB.
+                cache_cfg = replace(cache_cfg, ring_slots=min(cache_cfg.ring_slots, 8 * spec.top_k))
             eng.runtime = CacheRuntime(spec, eng.store, cache_cfg, eng.phase, predictor=predictor,
                                        prefetch_m=prefetch_m, io_workers=io_workers, record_events=record_events,
                                        overlap=overlap, min_score=prefetch_min_score, wait_mode=wait_mode)
@@ -201,6 +206,8 @@ def generate(eng: Engine, prompt_ids: list[int], max_new_tokens: int, *, prefill
     rec = RouteRecorder(eng.spec.moe_layers).install(eng.lm) if record_routes else None
     if eng.runtime is not None:
         eng.runtime.on_request_start()
+    if eng.budget is not None:
+        eng.budget.tick(where="request")       # before a new prompt: nothing running
     try:
         return _generate(eng, rec, prompt_ids, max_new_tokens, prefill_chunk, topk, stop_on_eos, kv, keep_kv)
     finally:
@@ -272,6 +279,8 @@ def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk,
         if rec:
             rec.flush("decode", pos)
         tok = emit(logits)
+        if eng.budget is not None:
+            eng.budget.tick(cache, where="decode")     # the token is evaluated: a safe point for a resize
         steps.append(time.perf_counter() - ts)
         t_ns.append(time.perf_counter_ns())
         hit_eos = hit_eos or tok in eos
