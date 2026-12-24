@@ -43,6 +43,9 @@ class Policy:
     def admit(self, k: int, v: int | None) -> bool:
         return True
 
+    def resize(self, capacity: int) -> None:
+        """The cache now holds `capacity` keys (adaptive budget). Only policies that size internal queues by it care."""
+
     def __len__(self) -> int:
         raise NotImplementedError
 
@@ -182,12 +185,19 @@ class TwoQ(Policy):
     name = "2q"
 
     def __init__(self, capacity: int, kin: float = 0.25, kout: float = 0.5):
-        self.capacity = max(1, capacity)
-        self.kin = max(1, int(round(kin * self.capacity)))
-        self.kout = max(1, int(round(kout * self.capacity)))
+        self._fractions = (kin, kout)
         self.a1in: OrderedDict[int, None] = OrderedDict()
         self.am: OrderedDict[int, None] = OrderedDict()
         self.a1out: OrderedDict[int, None] = OrderedDict()
+        self.resize(capacity)
+
+    def resize(self, capacity):
+        kin, kout = self._fractions
+        self.capacity = max(1, capacity)
+        self.kin = max(1, int(round(kin * self.capacity)))
+        self.kout = max(1, int(round(kout * self.capacity)))
+        while len(self.a1out) > self.kout:
+            self.a1out.popitem(last=False)
 
     def insert(self, k, t):
         if k in self.a1out:

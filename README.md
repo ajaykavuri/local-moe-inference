@@ -19,16 +19,29 @@ Checkpoint: `mlx-community/flint-mixed-3-4bit` @ `b1c3058` (pinned in `configs/f
 |---|---|---|---|
 | `resident` | E0 | everything (upstream mlx-vlm) | ~19 GiB, needs `sudo sysctl iogpu.wired_limit_mb=20480` |
 | `offload` | E1 | non-routed weights only; experts `pread` from the shards per MoE call | ~2.5 GiB |
+| `cached` | E2–E15 | as E1 plus a fixed or adaptive expert cache, layer-major prefill and optional prefetch | cache + ~3 GiB |
 | `offload-fill` | E0-max | as E1 plus experts admitted until a byte budget | budget + ~2.5 GiB |
 | layer streaming | E0-ref | one layer at a time (`runtime/mlx/layerstream.py`) | ~2 GiB |
+
+## Fastest configuration (Sprint 3)
+
+TinyLFU cache with separate phases, packed store, layer-major prefill, GPU kept warm, and prefetch from the activation predictor
+(`reports/sprint3_predictors.md`). The predictor's maps are not in git; train them once:
+
+```bash
+python -m traces.router_inputs            # heavy, ~20 min, 3.4 GB on disk
+python -m prefetch.activation_eval        # ~2 min, writes runs/activation_maps.npz
+python -m benchmarks.run --mode cached --budget-gb 3.3 --policy tinylfu --policy-kw tuned \
+    --phase-mode separate --packed --prefetch activation --prefetch-m 6 --out runs/fast.jsonl
+```
 
 ## Tests
 
 | tier | command | needs | time |
 |---|---|---|---|
-| T1 synthetic | `uv run pytest -m synthetic` | nothing (builds `flint-tiny`) | ~20 s |
+| T1 synthetic | `uv run pytest -m synthetic` | nothing (builds `flint-tiny`) | ~2 min |
 | T2 layer slice | `uv run pytest -m layer_slice` | checkpoint, <= 6 GB | ~1 min |
-| T3 golden | `uv run pytest -m golden` | golden files from H1.1; **heavy session** | ~30 min |
+| T3 golden | `uv run pytest -m golden` | golden files from H1.1; **heavy session** | ~55 min |
 
 `uv run pytest` runs T1 + T2 (golden is excluded by default).
 

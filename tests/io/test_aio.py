@@ -49,7 +49,8 @@ def predictor(tiny_spec, refs):
 
 def _engine(tiny_spec, tiny_manifest, predictor, store, cfg=None, m=4):
     cfg = cfg or CacheConfig(10, 16, policy="lru", phase_mode="separate", prefetch_slots=8)
-    return build_engine(tiny_spec, "cached", tiny_manifest, cache_cfg=cfg, predictor=predictor, prefetch_m=m, store=store)
+    return build_engine(tiny_spec, "cached", tiny_manifest, cache_cfg=cfg, predictor=predictor, prefetch_m=m, store=store,
+                        wait_mode="block")      # "auto" turns prefetch off on AC power
 
 
 def test_iopool_reads_into_given_rows(tiny_spec, tiny_manifest):
