@@ -174,3 +174,31 @@ def test_auto_wait_mode_follows_power_source(tiny_spec, tiny_manifest, refs, pre
         assert_same(generate(e, PROMPTS[2], NEW_TOKENS, prefill_chunk=CHUNK), refs[2])
         assert (rt.active_wait, rt.prefetch_on) == (m, True)
     close_engine(e)
+
+
+def test_failed_demand_read_does_not_poison_later_requests(tiny_spec, tiny_manifest, refs):
+    """A demand read that fails ends its request. The expert must not stay in the cache as if it had been read."""
+    from cache.manager import CacheConfig
+
+    e = _cached(tiny_spec, tiny_manifest, CacheConfig(30, 32, policy="lru", phase_mode="separate"))
+    n, real, errors = {"i": 0}, e.store, 0
+
+    class Flaky:
+        def read_into(self, *a):
+            n["i"] += 1
+            if n["i"] % 41 == 0:
+                raise OSError("injected")
+            return real.read_into(*a)
+
+    e.runtime.io.store = Flaky()
+    try:
+        for _ in range(4):
+            for p, ref in zip(PROMPTS[:8], refs):
+                try:
+                    assert_same(generate(e, p, NEW_TOKENS, prefill_chunk=CHUNK), ref)
+                except OSError:
+                    errors += 1
+                e.runtime.cache.check()
+        assert errors > 3
+    finally:
+        close_engine(e)

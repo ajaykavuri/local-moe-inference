@@ -168,6 +168,7 @@ class CacheRuntime:
         self.from_x = getattr(predictor, "from_activations", False)      # predicts from the router input, not from past routes
         self.early = self.from_x if prefetch_early is None else prefetch_early
         self.stats = CacheStats()
+        self.unread: list[int] = []              # experts whose demand read failed: dropped from the cache when the request ends
         self.pending: dict[int, object] = {}     # key -> Future of an in-flight prefetch
         self.read_log: list = [] if record_events else None
         self._reset_routes()
@@ -222,6 +223,9 @@ class CacheRuntime:
         """All GPU work is finished (generate evaluated the last logits): drain reads, unpin all."""
         self._drain()
         self.cache.release()
+        for k in self.unread:
+            self.cache.invalidate(k)
+        self.unread.clear()
 
     def _drain(self):
         for k, fut in list(self.pending.items()):
@@ -387,7 +391,12 @@ class CacheRuntime:
         if reads or early_futs:
             tr = time.perf_counter_ns()
             futs = early_futs + [self.io.submit(layer, e, s, "demand") for e, s in reads]
-            res = self.io.gather(futs, wait=self.wait)
+            try:
+                res = self.io.gather(futs, wait=self.wait)
+            except BaseException:
+                # the request dies here, but the cache lives on: these slots may hold anything
+                self.unread += [layer * self.E + e for e, _ in {*plan.reads, *reads}]
+                raise
             st.io_wait_ns += time.perf_counter_ns() - tr
             ph["io_wait_ns"] += time.perf_counter_ns() - tr
             st.demand_reads += len(res)

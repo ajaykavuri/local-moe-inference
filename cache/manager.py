@@ -278,6 +278,13 @@ class SlotCache:
         self._pinned_calls.append(pinned_now)
         return plan
 
+    def invalidate(self, k: int) -> None:
+        """Forget an expert whose bytes never arrived. Not while it is pinned."""
+        if k in self.where:
+            if k in self.pins:
+                raise RuntimeError(f"invalidate({k}) while it is pinned")
+            self.free.append(self._drop(k, "read_failed"))
+
     def release(self, keep_last: int = 0) -> None:
         """Unpin every call except the most recent `keep_last` ones."""
         n = len(self._pinned_calls) - keep_last
