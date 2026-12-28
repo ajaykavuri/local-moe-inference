@@ -84,6 +84,8 @@ A prototype needs drafting to be worthwhile in general (S4.2: yes, against the S
 
 Both cases are better than what was measured. The energy row covers the CPU, the GPU and the Neural Engine; it needed 0.346 J. The draft is a small part of the energy, and the rest stays where it is. That includes Flint's work on guesses that turn out wrong.
 
+**At 8.3 GB**, measured after this decision, drafting on the GPU gains more: 43.4 → 35.7 ms per token (`sprint4_drafting.md`). The Neural Engine would still not help. The draft takes 2.8 ms of those 35.7, so that is the most it could save against drafting on the GPU, and the slowdown measured above, about 10 ms per block or 3 ms per token at 3 tokens per pass, would use it up. That slowdown was measured at 3.3 GB only. Read literally, against *no* drafting, the 15% condition would be within reach at this size, but the gain would come from drafting, not from the Neural Engine.
+
 **What would change this:** a drafter that is much more often right, so that a pass yields more tokens; or a system where the GPU is busy all the time, so that taking 6 ms of work off it matters. Here the GPU mostly waits.
 
 ## Prior work

@@ -7,6 +7,7 @@ Sprint 4 items 2–5, postconditions S4.2, S4.3 and S4.4 · Apple M4 Pro, 24 GB,
 - On the best Sprint 2 engine, a small draft model saves 19% of the time per token (95.0 → 76.9 ms).
 - On today's best engine, which reads ahead, the same drafting saves 5% (interval 1 to 8%): the two fix the same waiting.
 - Drafting during the first reads of the next pass gives 57.2 ms per token, against 60.3 without drafting and 95.1 for the Sprint 2 engine. Its lead over ordinary drafting (0.9 ms) is not statistically certain.
+- With 8.3 GB for experts, drafting saves 18%, much more than at 3.3 GB: 43.4 → **35.7 ms per token**. The head start adds nothing there.
 - The original idea, drafting inside every single wait, helps the Sprint 2 engine by 3% and slows the best one down by 7%.
 
 ## How it works
@@ -89,6 +90,28 @@ Two more variants were measured on validation prompts and not built:
 - **Starting the draft two layers before the end of a pass**, by guessing the next token from the unfinished state: right only 59% of the time, with 3 ms of waiting left to hide 6 ms of drafting.
 - **Drafting the next block while the current one is checked**, from the older state: usable at 40% of the points tested, at best about 1 ms per pass.
 
+## With 8.3 GB for experts
+
+Half of the experts fit into RAM. Same 20 held-out prompts, 64 tokens, 6 repeats in alternating order; the stopping rule was fitted again on validation prompts. All 600 runs matched the reference. In 10 of them swap grew by more than 64 MB, none with drafting; they are left out of the averages.
+
+| | ms per token, mean | p50 | p95 | waiting for the SSD | tokens per pass |
+|---|---|---|---|---|---|
+| Sprint 2 engine, no drafting | 61.9 | 61.5 | 88.4 | 31.9 | 1 |
+| look-ahead prefetch | 44.4 | 43.2 | 55.1 | 9.9 | 1 |
+| + cheaper waits | 43.4 | 41.9 | 55.5 | 9.4 | 1 |
+| **+ DFlash-2, one after the other** | **35.7** | 30.3 | 62.4 | 10.4 | 3.00 |
+| + DFlash-2 with a head start | 35.9 | 29.9 | 62.0 | 9.8 | 3.00 |
+
+| comparison | change in time per token (95% interval over prompts) |
+|---|---|
+| drafting against no drafting, same engine | **−17.7%** (−22.4 to −12.5) |
+| cheaper waits against look-ahead alone | −1.8% (−3.7 to +0.1): not certain |
+| head start against one after the other | +0.4% (−1.0 to +1.7): no difference |
+
+We had expected drafting to gain less here, because there is less waiting to save. The opposite is true: more of the experts a guessed token needs are in RAM, so an extra token in a pass costs about 19 ms instead of 43. A guess now has to be right a little less than half of the time to pay, not three times in four, so the engine checks 2.5 guesses per pass and gets 3.0 tokens out of it.
+
+The session averages moved by up to 6 ms for the arm without drafting (40.8 to 46.7), probably from other programs. Drafting was ahead in every session.
+
 ## S4.3: are the outputs still exact?
 
 **Yes, bit for bit.** Tokens, logits, expert choices and router weights are those of ordinary one-token decoding.
@@ -106,7 +129,7 @@ What is guaranteed: the same bits as this engine without drafting, on the same m
 
 ## Limits
 
-One machine, one model, 64 new tokens per prompt, one cache size (3.3 GB). At 8.3 GB there is less waiting to save, so drafting should gain less from it; that was not measured. The drafter was trained for the full-precision Flint, not for this 3/4-bit version.
+One machine, one model, 64 new tokens per prompt, two cache sizes. Drafting with the other drafters and inside the waits was measured at 3.3 GB only. The drafter was trained for the full-precision Flint, not for this 3/4-bit version.
 
 ## Prior work
 

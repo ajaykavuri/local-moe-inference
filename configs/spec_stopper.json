@@ -99,5 +99,26 @@
   "fitted_on": [
    "runs/s4/val_calib_s2.jsonl"
   ]
+ },
+ "dflash|8.3 GB|pf=look,w=1": {
+  "cost_ms": [
+   0.0,
+   46.77,
+   64.46,
+   83.31,
+   102.15,
+   118.21,
+   134.27,
+   150.33,
+   166.39
+  ],
+  "draft_ms": 7.15,
+  "calib": [
+   0.98,
+   1.5
+  ],
+  "fitted_on": [
+   "runs/s4/val_calib_83.jsonl"
+  ]
  }
 }

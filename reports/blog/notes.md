@@ -20,7 +20,8 @@ Raw material, not a draft. All numbers: MacBook Pro M4 Pro, 24 GB, `flint-mixed-
 - That is about 17 tokens per second
 - For comparison: 14 fully loaded. We did not beat RAM, we made it optional
 - The rows come from different benchmark sets, so compare neighbours, not the ends to the decimal
-- With 8.3 GB for experts (half of them): 59.7 without prefetch, 47.4 reading ahead one layer, 42.8 reading ahead two (23 tokens per second). Drafting not measured at this size
+- With 8.3 GB for experts (half of them): 59.7 without prefetch, 47.4 reading ahead one layer, 42.8 reading ahead two
+  - Then drafting: 43.4 → **35.7** in its own runs, 28 tokens per second. Our record
 
 ## What worked
 - **Cache**
@@ -42,6 +43,9 @@ Raw material, not a draft. All numbers: MacBook Pro M4 Pro, 24 GB, `flint-mixed-
   - The usual arithmetic breaks here: checking one more token costs about 43 ms (its experts must be fetched), producing one costs about 60
   - So a guess must be right about 3 times in 4 to break even; only check guesses the small model is sure of
   - Sprint 2 engine: 95.0 → 76.9 ms (−19%). Best engine: about −5% (interval −8 to −1%, 10 repeats)
+  - With 8.3 GB it gains far more: 18% instead of 5%. The expectation beforehand was the opposite
+  - Why: an extra guess costs 19 ms instead of 43, because its experts are more often in RAM; it has to be right a bit less than half of the time instead of three in four
+  - Head start: no effect at 8.3 GB
   - It costs energy: 11% more per token for the whole chip (0.514 vs 0.461 J), about 21% more for the GPU alone (0.277 vs 0.228 J)
   - The stopping rule is not new: EVICT (2605.00342), DraftExpert (2607.24434)
 - **Head start**
