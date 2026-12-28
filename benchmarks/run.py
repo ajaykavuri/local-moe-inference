@@ -49,7 +49,7 @@ def main() -> None:
     ap.add_argument("--phase-mode", choices=("shared", "separate"), default="shared")
     ap.add_argument("--allocation", choices=("global", "per_layer"), default="global")
     ap.add_argument("--ring-slots", type=int, default=256)
-    ap.add_argument("--prefetch", default="none", choices=("none", "unigram", "spatial", "temporal", "combined", "trigram"))
+    ap.add_argument("--prefetch", default="none", choices=("none", "unigram", "spatial", "temporal", "combined", "trigram", "activation"))
     ap.add_argument("--prefetch-m", type=int, default=8)
     ap.add_argument("--prefetch-slots", type=int, help="default 2 x prefetch-m")
     ap.add_argument("--prefetch-min-score", default="tuned",
@@ -62,6 +62,10 @@ def main() -> None:
                     help="warm: keep the GPU busy with throwaway kernels while decode waits for reads (faster, ~2.8x the energy); "
                     "auto: warm on AC power, block on battery, resolved per request and recorded in every row")
     ap.add_argument("--events", action="store_true", help="write the prefetch/cache event stream next to --out")
+    ap.add_argument("--prefill-order", choices=("chunk", "layer"),
+                    help="layer (default in cached mode): all chunks through each layer, with two whole-layer staging buffers "
+                    "(0.7 GB); chunk: each chunk through all layers (the only order of the other modes, and of Sprint 2)")
+    ap.add_argument("--prefill-ahead-min-tokens", type=int, help="layer order: read ahead only for prompts at least this long")
     ap.add_argument("--prefill-chunk", type=int, help="override runtime.prefill_chunk")
     ap.add_argument("--split", default="test")
     ap.add_argument("--ids", nargs="*")
@@ -77,10 +81,13 @@ def main() -> None:
                     "(default 8 for offload modes, 21 for resident)")
     ap.add_argument("--max-swap-growth-gb", type=float, default=1.0, help="watchdog: abort if system swap grows more")
     a = ap.parse_args()
+    if a.prefill_order is None:
+        a.prefill_order = "layer" if a.mode == "cached" else "chunk"
     if a.max_footprint_gb is None:
         # offload-fill / cached hold up to budget_gb of experts on top of the ~2 GiB E1 working set
         # (cached also preallocates the ring + prefetch slots).
         extra = (a.ring_slots + (a.prefetch_slots or 2 * a.prefetch_m)) * 1.4e-3 if a.mode == "cached" else 0.0
+        extra += 512 * 1.4e-3 if a.prefill_order == "layer" else 0.0
         a.max_footprint_gb = {"resident": 21.0, "offload-fill": (a.budget_gb or 0) + 4.0,
                               "cached": (a.budget_gb or 0) * 1e9 / 2**30 + extra + 4.0}.get(a.mode, 8.0)
     guard = {"max_footprint": int(a.max_footprint_gb * 2**30), "max_swap_growth": int(a.max_swap_growth_gb * 2**30)}
@@ -110,6 +117,7 @@ def main() -> None:
     if eng.runtime is not None:
         header["cache_cfg"] = {k: v for k, v in vars(eng.runtime.cfg).items() if k != "layer_weights"}
         header["pool_bytes"] = eng.runtime.pool.nbytes
+        header["stage_bytes"] = eng.prefiller.stage.pool.nbytes if eng.prefiller else 0
         header["store"] = type(eng.store).__name__
         header["predictor"] = predictor_desc
     ev_f = open(out.with_suffix(".events.jsonl"), "w") if a.events and eng.runtime is not None else None
@@ -179,17 +187,26 @@ def cached_engine_kwargs(a, spec, manifest) -> dict:
     cfg = CacheConfig(int(a.budget_gb * 1e9 // nb), a.ring_slots, policy=a.policy, policy_kw=policy_kw,
                       allocation=a.allocation, layer_weights=weights, phase_mode=a.phase_mode, prefetch_slots=pf_slots)
     kw = {"cache_cfg": cfg, "io_workers": a.io_workers, "record_events": a.events, "prefetch_m": a.prefetch_m,
-          "overlap": not a.no_early_start, "wait_mode": a.wait_mode}
+          "overlap": not a.no_early_start, "wait_mode": a.wait_mode, "prefill_order": a.prefill_order,
+          "prefill_ahead_min_tokens": a.prefill_ahead_min_tokens}
+    if a.prefill_order == "layer":
+        from traces.popularity import prefill_popularity
+
+        kw["prefill_hot"] = prefill_popularity()
     if a.prefetch != "none":
         if a.prefetch_min_score == "tuned":
             from common.sysinfo import REPO_ROOT
 
             t = json.loads((REPO_ROOT / "configs/prefetch_tuned.json").read_text())["tiers"]
-            kw["prefetch_min_score"] = float(t[a.prefetch]["min_score"])
+            kw["prefetch_min_score"] = float(t[a.prefetch]["min_score"]) if a.prefetch in t else -float("inf")
         else:
             kw["prefetch_min_score"] = float(a.prefetch_min_score)
         a.prefetch_min_score_resolved = kw["prefetch_min_score"]
-    if a.prefetch != "none":
+    if a.prefetch == "activation":
+        from prefetch.activation import EnginePredictor
+
+        kw["predictor"], kw["predictor_desc"] = EnginePredictor.load(ACTIVATION_MAPS), {"tier": "activation", "trained_on": "train split"}
+    elif a.prefetch != "none":
         kw["predictor"], kw["predictor_desc"] = trained_predictor(a.config, a.prefetch, spec)
     if a.packed:
         from storage.packer.pack import PackedStore, default_out
@@ -199,6 +216,9 @@ def cached_engine_kwargs(a, spec, manifest) -> dict:
     pd = kw.pop("predictor_desc", None)
     kw["predictor_desc"] = pd
     return kw
+
+
+ACTIVATION_MAPS = Path(__file__).resolve().parent.parent / "runs/activation_maps.npz"       # written by prefetch.activation_eval
 
 
 def tuned_policy_kw(policy: str, budget_gb: float) -> dict:

@@ -1,0 +1,54 @@
+Now drawing from 'Battery Power'
+ -InternalBattery-0 (id=22347875)	86%; discharging; 11:28 remaining present: true
+  1024 bf16      decode   0.26 ms/layer (  +0.0 ms/token over 14 layers)  chunk    7.16 ms/layer  16.000 bits  temp 0 MB
+  1024 int8      decode   0.36 ms/layer (  +1.4 ms/token over 14 layers)  chunk    7.16 ms/layer  8.500 bits  temp 0 MB
+  1024 int4      decode   0.35 ms/layer (  +1.2 ms/token over 14 layers)  chunk    7.14 ms/layer  5.000 bits  temp 0 MB
+  1024 int4-g64  decode   0.36 ms/layer (  +1.4 ms/token over 14 layers)  chunk    7.27 ms/layer  4.500 bits  temp 0 MB
+  1024 tq4       decode   0.51 ms/layer (  +3.5 ms/token over 14 layers)  chunk    7.88 ms/layer  4.125 bits  temp 0 MB
+  1024 tq4k3v    decode   0.51 ms/layer (  +3.4 ms/token over 14 layers)  chunk    7.63 ms/layer  3.625 bits  temp 0 MB
+  1024 tq3       decode   0.53 ms/layer (  +3.7 ms/token over 14 layers)  chunk    7.60 ms/layer  3.125 bits  temp 0 MB
+  8192 bf16      decode   0.36 ms/layer (  +0.0 ms/token over 14 layers)  chunk   19.17 ms/layer  16.000 bits  temp 19 MB
+  8192 int8      decode   0.67 ms/layer (  +4.3 ms/token over 14 layers)  chunk   18.98 ms/layer  8.500 bits  temp 0 MB
+  8192 int4      decode   0.62 ms/layer (  +3.6 ms/token over 14 layers)  chunk   18.92 ms/layer  5.000 bits  temp 0 MB
+  8192 int4-g64  decode   0.63 ms/layer (  +3.7 ms/token over 14 layers)  chunk   19.30 ms/layer  4.500 bits  temp 0 MB
+  8192 tq4       decode   0.74 ms/layer (  +5.3 ms/token over 14 layers)  chunk   22.93 ms/layer  4.125 bits  temp 0 MB
+  8192 tq4k3v    decode   0.75 ms/layer (  +5.5 ms/token over 14 layers)  chunk   23.36 ms/layer  3.625 bits  temp 0 MB
+  8192 tq3       decode   0.76 ms/layer (  +5.5 ms/token over 14 layers)  chunk   22.70 ms/layer  3.125 bits  temp 0 MB
+ 32768 bf16      decode   0.64 ms/layer (  +0.0 ms/token over 14 layers)  chunk   63.45 ms/layer  16.000 bits  temp 0 MB
+ 32768 int8      decode   1.51 ms/layer ( +12.1 ms/token over 14 layers)  chunk   64.61 ms/layer  8.500 bits  temp 36 MB
+ 32768 int4      decode   1.44 ms/layer ( +11.2 ms/token over 14 layers)  chunk   62.91 ms/layer  5.000 bits  temp 0 MB
+ 32768 int4-g64  decode   1.40 ms/layer ( +10.7 ms/token over 14 layers)  chunk   62.37 ms/layer  4.500 bits  temp 0 MB
+ 32768 tq4       decode   2.06 ms/layer ( +19.8 ms/token over 14 layers)  chunk   75.95 ms/layer  4.125 bits  temp 0 MB
+ 32768 tq4k3v    decode   1.95 ms/layer ( +18.3 ms/token over 14 layers)  chunk   73.80 ms/layer  3.625 bits  temp 0 MB
+ 32768 tq3       decode   1.99 ms/layer ( +18.9 ms/token over 14 layers)  chunk   74.58 ms/layer  3.125 bits  temp 0 MB
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+[transformers] Token indices sequence length is longer than the specified maximum sequence length for this model (281792 > 262144). Running this sequence through the model will result in indexing errors
+wikitext 32768 tokens, documents [4088, 16376, 32749], golden prompts 5
+Traceback (most recent call last):
+  File "/Users/ajayk625/Documents/coding/projects/moe_inference/benchmarks/kv_quality.py", line 158, in main
+    row, nll, top = perplexity(eng, wiki, c)
+                    ~~~~~~~~~~^^^^^^^^^^^^^^
+  File "/Users/ajayk625/Documents/coding/projects/moe_inference/benchmarks/kv_quality.py", line 62, in perplexity
+    nll, top = score(eng, ids, prefill_chunk=chunk)
+               ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/Users/ajayk625/Documents/coding/projects/moe_inference/runtime/mlx/engine.py", line 298, in score
+    hs = eng.prefiller.run(lm, list(ids), kv, prefill_chunk, all_hidden=True)
+  File "/Users/ajayk625/Documents/coding/projects/moe_inference/runtime/mlx/prefill.py", line 226, in run
+    mx.eval(xs[c - self.max_queued])
+    ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+KeyboardInterrupt
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "<frozen runpy>", line 198, in _run_module_as_main
+  File "<frozen runpy>", line 88, in _run_code
+  File "/Users/ajayk625/Documents/coding/projects/moe_inference/benchmarks/kv_quality.py", line 184, in <module>
+    main()
+    ~~~~^^
+  File "/Users/ajayk625/Documents/coding/projects/moe_inference/benchmarks/kv_quality.py", line 157, in main
+    with MemWatch(**guard) as w:
+         ~~~~~~~~^^^^^^^^^
+  File "/Users/ajayk625/Documents/coding/projects/moe_inference/common/memwatch.py", line 110, in __exit__
+    raise MemoryGuardTripped(self.tripped)
+common.memwatch.MemoryGuardTripped: swap grew > 1024 MB

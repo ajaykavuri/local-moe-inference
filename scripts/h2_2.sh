@@ -13,7 +13,7 @@ log() { tee -a "$OUT/h2_2.log"; }
 echo "swap before: $(sysctl -n vm.swapusage)  base: $POLICY $MODE" | log
 KW=$([ "$POLICY" = lru ] && echo '{}' || echo tuned)
 pf() { local name=$1; shift
-  uv run python -m benchmarks.run --mode cached --wait-mode block --budget-gb 3.3 --packed --bench-set --repeats 5 --cache warm \
+  uv run python -m benchmarks.run --mode cached --prefill-order chunk --wait-mode block --budget-gb 3.3 --packed --bench-set --repeats 5 --cache warm \
       --policy "$POLICY" --policy-kw "$KW" --phase-mode "$MODE" --events --out "$OUT/s27_${name}.jsonl" "$@" 2>&1 \
       | grep -v PyTorch | log
 }

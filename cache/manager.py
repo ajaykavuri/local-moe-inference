@@ -341,6 +341,44 @@ class SlotCache:
         and the caller performs a demand read into the same slot."""
         self.inflight.discard(self.key(layer, expert))
 
+    # ------------------------------------------------------------------ adaptive budget (Sprint 3 item 4)
+    def resize(self, capacity: int) -> dict[int, int]:
+        """Make the persistent cache `capacity` slots big, at a point where nothing is pinned and no prefetch is in flight.
+
+        Growing adds free slot numbers after the current ones; every expert keeps its slot. Shrinking evicts the policy's victims
+        until the cache fits, empties the ring and the prefetch FIFO, and renumbers the experts that stay to slots 0, 1, ... so the
+        caller can allocate a smaller pool. Returns {old slot: new slot} of every expert that stays. Global allocation only."""
+        if self.cfg.allocation != "global":
+            raise ValueError("resizing needs allocation='global'")
+        if self.pins or self.inflight:
+            raise RuntimeError("resize while experts are pinned or reads are in flight")
+        if capacity < 0:
+            raise ValueError("capacity must be >= 0")
+        part = self._part[self.layers[0]]
+        old_total = self.cfg.total_slots
+        if capacity >= self.cfg.capacity_slots:
+            self.free = list(range(old_total + capacity - self.cfg.capacity_slots - 1, old_total - 1, -1)) + self.free
+            keep = {slot: slot for _, slot in self.where.values()}
+        else:
+            evicted = 0
+            while part.count > capacity:
+                self._drop(part.policy.victim(self.pins), "budget")
+                evicted += 1
+            for k in list(self.ring) + list(self.pf):
+                self._drop(k, "budget")
+            keep = {}
+            for k, (region, slot) in sorted(self.where.items(), key=lambda kv: kv[1][1]):
+                keep[slot] = len(keep)
+                self.where[k] = (region, keep[slot])
+            self.free = list(range(capacity + self.cfg.ring_slots + self.cfg.prefetch_slots - 1, len(keep) - 1, -1))
+            self.cancelled.clear()
+            self._ev("budget_evict", -1, evicted)
+        self.cfg.capacity_slots = capacity
+        part.quota = capacity
+        part.policy.resize(capacity)
+        self._ev("resize", -1, capacity)
+        return keep
+
     # ------------------------------------------------------------------ invariants (tests)
     def check(self) -> None:
         slots = [s for _, s in self.where.values()]

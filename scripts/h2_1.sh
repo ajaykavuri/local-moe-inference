@@ -20,7 +20,7 @@ uv run pytest -m golden -k cached -q -p no:cacheprovider 2>&1 | log
 # 2. S2.3: E1-E5 on the benchmark set (5 requests x 3 repeats, 64 new tokens), packed store, cache persists
 run() { # name budget extra-args...
   local name=$1 b=$2; shift 2
-  uv run python -m benchmarks.run --mode cached --wait-mode block --budget-gb "$b" --packed --bench-set --repeats 3 --cache warm \
+  uv run python -m benchmarks.run --mode cached --prefill-order chunk --wait-mode block --budget-gb "$b" --packed --bench-set --repeats 3 --cache warm \
       --out "$OUT/s23_${name}_${b}.jsonl" "$@" 2>&1 | grep -v PyTorch | log
 }
 run E1 0 --policy lru
@@ -35,7 +35,7 @@ done
 # 3. S2.4: pollution workload (session turns with two ~2k-token prompts in between), 3.3 GB, 3 repeats
 IDS="repeated_session-00-t0 repeated_session-00-t1 long_context-015 repeated_session-00-t2 long_context-019 repeated_session-00-t3"
 pol() { local name=$1; shift
-  uv run python -m benchmarks.run --mode cached --wait-mode block --budget-gb 3.3 --packed --ids $IDS --max-new 64 --repeats 3 --cache warm \
+  uv run python -m benchmarks.run --mode cached --prefill-order chunk --wait-mode block --budget-gb 3.3 --packed --ids $IDS --max-new 64 --repeats 3 --cache warm \
       --out "$OUT/s24_${name}.jsonl" "$@" 2>&1 | grep -v PyTorch | log
 }
 pol 1-shared-lru            --policy lru --phase-mode shared
@@ -44,7 +44,7 @@ pol 3-separate-tinylfu      --policy tinylfu --policy-kw tuned --phase-mode sepa
 pol 4-separate-lru-chunk128 --policy lru --phase-mode separate --prefill-chunk 128
 
 # 4. S2.9: all-hit floor (coding-001 refills nothing after its first run), 10 GB budget
-uv run python -m benchmarks.run --mode cached --wait-mode block --budget-gb 10 --packed --ids coding-001 --max-new 64 --repeats 4 \
+uv run python -m benchmarks.run --mode cached --prefill-order chunk --wait-mode block --budget-gb 10 --packed --ids coding-001 --max-new 64 --repeats 4 \
     --cache warm --policy lru --out "$OUT/s29_allhit.jsonl" 2>&1 | grep -v PyTorch | log
 
 echo "swap after: $(sysctl -n vm.swapusage)" | log

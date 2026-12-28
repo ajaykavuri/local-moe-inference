@@ -76,10 +76,22 @@ class RouteRecorder:
 
     def flush(self, phase: str, start_pos: int) -> None:
         """Call after the forward has been evaluated."""
-        if set(self._pending) != set(self.moe_layers):
-            raise RuntimeError(f"route hook saw layers {sorted(self._pending)} != MoE layers")
-        idx = [self._pending[l][0] for l in self.moe_layers]
-        w = [self._pending[l][1] for l in self.moe_layers]
+        self._append(self._pending, phase, start_pos)
+        self._pending.clear()
+
+    def add_step(self, routes: dict, phase: str, start_pos: int) -> None:
+        """Record one forward step from `routes` (layer -> (indices, weights)) instead of from what the
+        hook saw last: layer-major prefill visits all chunks of a layer before the next layer."""
+        self._append(routes, phase, start_pos)
+
+    def discard_pending(self) -> None:
+        self._pending.clear()
+
+    def _append(self, routes: dict, phase: str, start_pos: int) -> None:
+        if set(routes) != set(self.moe_layers):
+            raise RuntimeError(f"route hook saw layers {sorted(routes)} != MoE layers")
+        idx = [routes[l][0] for l in self.moe_layers]
+        w = [routes[l][1] for l in self.moe_layers]
         idx_np = np.stack([np.array(a)[0] for a in idx], axis=1)          # [L, n_moe, k]
         w_np = np.stack([np.array(a.astype(mx.float32))[0] for a in w], axis=1)
         order = np.argsort(idx_np, axis=-1, kind="stable")
@@ -89,7 +101,6 @@ class RouteRecorder:
             "experts": np.take_along_axis(idx_np, order, -1).astype(np.int16),   # sorted sets
             "weights": np.take_along_axis(w_np, order, -1).astype(np.float32),
         })
-        self._pending.clear()
 
     def stacked(self, phase: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """(positions [N], experts [N, n_moe, k], weights [N, n_moe, k]) for one phase."""

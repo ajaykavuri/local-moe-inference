@@ -96,3 +96,61 @@ def test_layer_slices_bit_exact(real_spec, real_manifest):
     assert covered == spec.moe_layers
     assert stats.misses > 0
     store.close()
+
+
+def test_layer_major_prefill_bit_exact_on_real_layers(real_spec, real_manifest):
+    """S3.10 on real weights: layers 0-5 (2 dense + 4 MoE) over a 3-chunk prompt. Layer-major prefill with read-ahead
+    against the upstream layers run chunk by chunk: last chunk's hidden states, every route, every KV cache."""
+    from types import SimpleNamespace
+
+    from cache.manager import CacheConfig
+    from runtime.mlx.cached import CachedSwitchGLU, CacheRuntime
+    from runtime.mlx.prefill import LayerMajorPrefill
+    from runtime.mlx.routing import RouteRecorder
+
+    spec, n = real_spec, 6
+    moe = [l for l in spec.moe_layers if l < n]
+    st = LayerStreamer(spec)
+    ids = (_token_ids(spec, 600) * 2)[:1123]
+    st.materialize(range(n))
+    lm = SimpleNamespace(model=SimpleNamespace(layers=st.layers[:n], embed_tokens=st.lm.model.embed_tokens, norm=st.lm.model.norm))
+
+    kv_ref = st.lm.make_cache()[:n]
+    with RouteRecorder(moe).install(lm) as rec:
+        for s in range(0, len(ids), CHUNK):
+            x = st.embed(ids[s : s + CHUNK])
+            for i in range(n):
+                x = st.run_layer(i, x, kv_ref[i])
+            ref = st.lm.model.norm(x)
+            mx.eval(ref, [c.state for c in kv_ref])
+            rec.flush("prefill", s)
+        ref_routes = rec.stacked("prefill")
+
+    store = ExpertStore(real_manifest, spec.path, nocache=True)
+    view = SimpleNamespace(moe_layers=moe, num_experts=spec.num_experts)
+    phase = {"phase": "prefill"}
+    rt = CacheRuntime(view, store, CacheConfig(300, 16), phase)
+    for l in moe[:2]:       # some experts already in the decode cache: these are copied, not read
+        plan = rt.cache.access(l, range(0, 256, 4), "decode")
+        rt.io.read_now([(l, e, s) for e, s in plan.reads])
+        rt.cache.release()
+    cfg = spec.config
+    for i in moe:
+        quant = {p: spec.proj_quant(i, p) for p in ("gate_proj", "up_proj", "down_proj")}
+        st.layers[i].mlp.switch_mlp = CachedSwitchGLU(i, rt, spec.num_experts, cfg["hidden_size"], cfg["moe_intermediate_size"], quant)
+    pre = LayerMajorPrefill(rt)
+    for _ in range(2):
+        kv = st.lm.make_cache()[:n]
+        with RouteRecorder(moe).install(lm) as rec:
+            h = pre.run(lm, ids, kv, CHUNK, rec)
+            routes = rec.stacked("prefill")
+        assert mx.array_equal(h, ref).item()
+        assert all(np.array_equal(a, b) for a, b in zip(routes, ref_routes))
+        for a, b in zip(kv, kv_ref):
+            assert all(mx.array_equal(x, y).item() for x, y in zip(a.state, b.state))
+    assert rt.cache.stats["prefill"].hits > 0
+    assert proc_mem().lifetime_max_footprint < 6 * 2**30, "T2 must stay <= 6 GB"
+    mx.synchronize()
+    pre.close()
+    rt.close()
+    store.close()

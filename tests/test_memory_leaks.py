@@ -95,7 +95,8 @@ def test_stream_generate_repeated_is_flat(tiny_spec):
     assert max(active[2:]) - min(active[2:]) < 1 * 2**20, active
 
 
-def test_closed_cached_engines_free_their_pool(tiny_spec, tiny_manifest):
+@pytest.mark.parametrize("order", ["chunk", "layer"])
+def test_closed_cached_engines_free_their_pool(tiny_spec, tiny_manifest, order):
     """Building and closing cached engines in one process (as the golden tests do) must not accumulate pools."""
     import weakref
 
@@ -106,9 +107,9 @@ def test_closed_cached_engines_free_their_pool(tiny_spec, tiny_manifest):
     base = mx.get_active_memory()
     slots = int(100e6 // tiny_spec.expert_nbytes(tiny_spec.moe_layers[0]))     # ~100 MB pool each
     for i in range(3):
-        eng = build_engine(tiny_spec, "cached", tiny_manifest, cache_cfg=CacheConfig(slots, 16))
+        eng = build_engine(tiny_spec, "cached", tiny_manifest, cache_cfg=CacheConfig(slots, 16), prefill_order=order)
         generate(eng, _prompt(i, 60), 4, prefill_chunk=64)
-        pool = weakref.ref(eng.runtime.pool)
+        pools = [weakref.ref(eng.runtime.pool)] + ([weakref.ref(eng.prefiller.stage.pool)] if eng.prefiller else [])
         close_engine(eng)                       # the handle `eng` stays alive, like a pytest fixture's
-        assert pool() is None, "closed engine still holds its expert pool"
+        assert all(p() is None for p in pools), "closed engine still holds its expert pool"
         assert mx.get_active_memory() - base < 5 * 2**20

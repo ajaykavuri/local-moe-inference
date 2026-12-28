@@ -10,7 +10,7 @@ from storage.manifest.build import manifest_path_from_config
 from storage.packer.pack import PackedStore, default_out
 B=sys.argv[1]; C="configs/flint.yaml"; spec=spec_from_config(C); man=json.loads(manifest_path_from_config(C).read_text()); gd=golden_dir(C)
 kw=json.load(open("configs/cache_tuned.json"))["budgets"][B]["tinylfu"]["policy_kw"]; IDS=["general_qa-008","coding-001","math-000","repeated_session-00-t2","long_context-005"]
-eng=build_engine(spec,"cached",man,cache_cfg=CacheConfig(int(float(B)*1e9//spec.expert_nbytes(2)),256,policy="tinylfu",policy_kw=kw,phase_mode="separate"),store=PackedStore(default_out(C),ckpt_path=spec.path,nocache=True))
+eng=build_engine(spec,"cached",man,prefill_order="chunk",cache_cfg=CacheConfig(int(float(B)*1e9//spec.expert_nbytes(2)),256,policy="tinylfu",policy_kw=kw,phase_mode="separate"),store=PackedStore(default_out(C),ckpt_path=spec.path,nocache=True))
 rt=eng.runtime; t=time.perf_counter(); [mx.eval(rt._warm@rt._warm) for _ in range(300)]; print(f"warm kernel {1e6*(time.perf_counter()-t)/300:.0f} us")
 G={r:load_golden(gd/f"{r}.npz") for r in IDS}; R={m:[] for m in ("block","warm")}; flagged=0
 def one(m,r,keep=True):

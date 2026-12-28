@@ -1,0 +1,48 @@
+Now drawing from 'Battery Power'
+ -InternalBattery-0 (id=22347875)	84%; discharging; 11:08 remaining present: true
+wikitext 32768 tokens, documents [4088, 16376, 32749], golden prompts 5
+bf16      chunk 512: ppl 14.3068 top-1 1.0000 72 s, peak 7.36 GiB swapΔ +426 MB
+bf16      chunk 384: ppl 14.3067 top-1 0.9999 76 s, peak 7.27 GiB swapΔ -48 MB
+bf16        4096 tokens: 8/8 right, ttft 5.7 s, tpot 88 ms, kv 156 MB, peak 6.17 GiB swapΔ -8 MB
+bf16       16384 tokens: 8/8 right, ttft 27.9 s, tpot 89 ms, kv 509 MB, peak 6.72 GiB swapΔ +0 MB
+bf16       32768 tokens: 8/8 right, ttft 67.2 s, tpot 88 ms, kv 977 MB, peak 7.32 GiB swapΔ +0 MB
+bf16      greedy: first difference at [None, None, None, None, None]
+int8      chunk 512: ppl 14.2531 top-1 0.9612 74 s, peak 7.01 GiB swapΔ +526 MB
+int8        4096 tokens: 8/8 right, ttft 6.3 s, tpot 87 ms, kv 102 MB, peak 6.34 GiB swapΔ +0 MB
+int8       16384 tokens: 8/8 right, ttft 27.7 s, tpot 99 ms, kv 287 MB, peak 6.55 GiB swapΔ +0 MB
+int8       32768 tokens: 8/8 right, ttft 68.1 s, tpot 102 ms, kv 536 MB, peak 7.01 GiB swapΔ +0 MB
+int8      greedy: first difference at [57, 85, 37, 100, 99]
+int4      chunk 512: ppl 14.0158 top-1 0.9290 73 s, peak 6.81 GiB swapΔ -8 MB
+int4        4096 tokens: 8/8 right, ttft 6.5 s, tpot 88 ms, kv 75 MB, peak 6.35 GiB swapΔ -24 MB
+int4       16384 tokens: 8/8 right, ttft 27.6 s, tpot 90 ms, kv 184 MB, peak 6.45 GiB swapΔ -8 MB
+int4       32768 tokens: 8/8 right, ttft 69.2 s, tpot 102 ms, kv 331 MB, peak 6.80 GiB swapΔ +0 MB
+int4      greedy: first difference at [22, 64, 7, 18, 29]
+tq4       chunk 512: ppl 14.3318 top-1 0.9170 77 s, peak 7.37 GiB swapΔ +0 MB
+tq4         4096 tokens: 8/8 right, ttft 5.9 s, tpot 89 ms, kv 67 MB, peak 6.31 GiB swapΔ -16 MB
+tq4        16384 tokens: 8/8 right, ttft 28.4 s, tpot 98 ms, kv 158 MB, peak 6.75 GiB swapΔ -80 MB
+tq4        32768 tokens: 8/8 right, ttft 69.9 s, tpot 107 ms, kv 279 MB, peak 7.42 GiB swapΔ -8 MB
+tq4       greedy: first difference at [1, 69, 37, 29, 25]
+tq4k3v    chunk 512: ppl 13.9219 top-1 0.8987 76 s, peak 7.28 GiB swapΔ +0 MB
+tq4k3v      4096 tokens: 8/8 right, ttft 6.4 s, tpot 93 ms, kv 64 MB, peak 6.35 GiB swapΔ -8 MB
+tq4k3v     16384 tokens: 8/8 right, ttft 28.9 s, tpot 93 ms, kv 143 MB, peak 6.74 GiB swapΔ +0 MB
+tq4k3v     32768 tokens: 8/8 right, ttft 68.7 s, tpot 106 ms, kv 250 MB, peak 7.36 GiB swapΔ +0 MB
+tq4k3v    greedy: first difference at [24, 69, 37, 56, 25]
+int4+swa  chunk 512: ppl 13.9660 top-1 0.8948 73 s, peak 6.77 GiB swapΔ +0 MB
+[0] turn 1 new=32749 ttft=  68.46s tpot= 102.0ms ssd=16.6+8.0GB peak=7.30GiB kv=0.98GB swapΔ=+0MB answer=ok ref={'compared': 42, 'first_divergence': None, 'tokens_equal': True, 'topk_logits_equal': True}
+[0] turn 2 new=   18 ttft=   0.77s tpot=  82.2ms ssd=2.2+4.8GB peak=6.90GiB kv=0.98GB swapΔ=+0MB answer=ok
+[1] turn 1 new=32749 ttft=  67.61s tpot=  90.5ms ssd=12.9+5.8GB peak=7.34GiB kv=0.98GB swapΔ=-8MB answer=ok ref={'compared': 42, 'first_divergence': None, 'tokens_equal': True, 'topk_logits_equal': True}
+[1] turn 2 new=   18 ttft=   0.72s tpot=  84.0ms ssd=2.0+4.8GB peak=6.91GiB kv=0.98GB swapΔ=+0MB answer=ok
+[0] turn 1 new=32749 ttft=  70.32s tpot=  99.7ms ssd=16.6+10.5GB peak=7.41GiB kv=0.33GB swapΔ=+0MB answer=ok ref={'compared': 66, 'first_divergence': 33, 'tokens_equal': False, 'topk_logits_equal': False}
+[0] turn 2 new=   18 ttft=   0.69s tpot=  95.6ms ssd=1.9+9.2GB peak=7.06GiB kv=0.33GB swapΔ=+0MB answer=ok
+[1] turn 1 new=32749 ttft=  71.04s tpot=  95.1ms ssd=12.3+8.5GB peak=7.42GiB kv=0.33GB swapΔ=-8MB answer=ok ref={'compared': 66, 'first_divergence': 33, 'tokens_equal': False, 'topk_logits_equal': False}
+[1] turn 2 new=   18 ttft=   0.67s tpot= 101.2ms ssd=1.8+9.4GB peak=7.06GiB kv=0.33GB swapΔ=+0MB answer=ok
+[0] turn 1 new=32749 ttft=  71.83s tpot= 108.5ms ssd=16.6+10.5GB peak=7.41GiB kv=0.33GB swapΔ=-8MB answer=ok ref={'compared': 66, 'first_divergence': 33, 'tokens_equal': False, 'topk_logits_equal': False}
+[0] turn 2 new=   18 ttft=   0.69s tpot=  96.0ms ssd=1.9+9.2GB peak=7.03GiB kv=0.33GB swapΔ=+0MB answer=ok
+[1] turn 1 new=32749 ttft=  71.43s tpot=  94.8ms ssd=12.3+8.5GB peak=7.39GiB kv=0.33GB swapΔ=-8MB answer=ok ref={'compared': 66, 'first_divergence': 33, 'tokens_equal': False, 'topk_logits_equal': False}
+[1] turn 2 new=   18 ttft=   0.66s tpot=  94.4ms ssd=1.8+9.4GB peak=7.04GiB kv=0.33GB swapΔ=+0MB answer=ok
+[0] turn 1 new=32749 ttft=  67.83s tpot= 101.0ms ssd=16.6+8.0GB peak=7.32GiB kv=0.98GB swapΔ=+0MB answer=ok ref={'compared': 42, 'first_divergence': None, 'tokens_equal': True, 'topk_logits_equal': True}
+[0] turn 2 new=   18 ttft=   0.75s tpot=  83.2ms ssd=2.2+4.8GB peak=6.90GiB kv=0.98GB swapΔ=+0MB answer=ok
+[1] turn 1 new=32749 ttft=  66.92s tpot=  92.7ms ssd=12.9+5.8GB peak=7.30GiB kv=0.98GB swapΔ=+0MB answer=ok ref={'compared': 42, 'first_divergence': None, 'tokens_equal': True, 'topk_logits_equal': True}
+[1] turn 2 new=   18 ttft=   0.74s tpot=  82.6ms ssd=2.0+4.8GB peak=6.90GiB kv=0.98GB swapΔ=+0MB answer=ok
+Now drawing from 'Battery Power'
+ -InternalBattery-0 (id=22347875)	16%; discharging; 0:09 remaining present: true

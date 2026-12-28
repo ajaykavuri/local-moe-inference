@@ -1,0 +1,477 @@
+{
+"request": "long_context-005",
+"repeat": 1,
+"unit": "ms since the first read",
+"layers": [
+{
+"layer": 2,
+"read_start": 0.0,
+"read_end": 59.775,
+"read_busy": 59.775,
+"reads": 192,
+"router_ready": 76.758,
+"wait_end": 77.928,
+"needed": 226
+},
+{
+"layer": 3,
+"read_start": 78.126,
+"read_end": 134.284,
+"read_busy": 56.158,
+"reads": 176,
+"router_ready": 111.191,
+"wait_end": 134.405,
+"needed": 224
+},
+{
+"layer": 4,
+"read_start": 129.675,
+"read_end": 190.648,
+"read_busy": 60.972,
+"reads": 182,
+"router_ready": 167.157,
+"wait_end": 190.74,
+"needed": 218
+},
+{
+"layer": 5,
+"read_start": 185.947,
+"read_end": 246.432,
+"read_busy": 60.485,
+"reads": 175,
+"router_ready": 223.277,
+"wait_end": 246.533,
+"needed": 226
+},
+{
+"layer": 6,
+"read_start": 241.833,
+"read_end": 300.539,
+"read_busy": 58.706,
+"reads": 176,
+"router_ready": 279.693,
+"wait_end": 300.635,
+"needed": 219
+},
+{
+"layer": 7,
+"read_start": 296.019,
+"read_end": 356.452,
+"read_busy": 60.432,
+"reads": 187,
+"router_ready": 333.287,
+"wait_end": 356.529,
+"needed": 228
+},
+{
+"layer": 8,
+"read_start": 352.015,
+"read_end": 414.701,
+"read_busy": 62.686,
+"reads": 187,
+"router_ready": 389.866,
+"wait_end": 414.805,
+"needed": 225
+},
+{
+"layer": 9,
+"read_start": 410.192,
+"read_end": 470.98,
+"read_busy": 60.788,
+"reads": 184,
+"router_ready": 448.26,
+"wait_end": 471.078,
+"needed": 216
+},
+{
+"layer": 10,
+"read_start": 466.554,
+"read_end": 523.866,
+"read_busy": 57.312,
+"reads": 175,
+"router_ready": 504.934,
+"wait_end": 523.971,
+"needed": 208
+},
+{
+"layer": 11,
+"read_start": 519.381,
+"read_end": 580.785,
+"read_busy": 61.403,
+"reads": 185,
+"router_ready": 556.68,
+"wait_end": 580.859,
+"needed": 216
+},
+{
+"layer": 12,
+"read_start": 576.289,
+"read_end": 639.066,
+"read_busy": 62.777,
+"reads": 188,
+"router_ready": 614.108,
+"wait_end": 639.185,
+"needed": 213
+},
+{
+"layer": 13,
+"read_start": 634.331,
+"read_end": 696.566,
+"read_busy": 62.235,
+"reads": 184,
+"router_ready": 673.599,
+"wait_end": 696.658,
+"needed": 219
+},
+{
+"layer": 14,
+"read_start": 691.929,
+"read_end": 756.097,
+"read_busy": 64.168,
+"reads": 190,
+"router_ready": 731.221,
+"wait_end": 756.222,
+"needed": 226
+},
+{
+"layer": 15,
+"read_start": 751.451,
+"read_end": 811.002,
+"read_busy": 59.551,
+"reads": 175,
+"router_ready": 790.533,
+"wait_end": 811.125,
+"needed": 200
+},
+{
+"layer": 16,
+"read_start": 806.291,
+"read_end": 866.32,
+"read_busy": 60.029,
+"reads": 176,
+"router_ready": 844.781,
+"wait_end": 866.461,
+"needed": 198
+},
+{
+"layer": 17,
+"read_start": 861.664,
+"read_end": 926.013,
+"read_busy": 64.348,
+"reads": 189,
+"router_ready": 899.664,
+"wait_end": 926.144,
+"needed": 217
+},
+{
+"layer": 18,
+"read_start": 921.326,
+"read_end": 979.595,
+"read_busy": 58.269,
+"reads": 174,
+"router_ready": 959.098,
+"wait_end": 979.701,
+"needed": 206
+},
+{
+"layer": 19,
+"read_start": 974.956,
+"read_end": 1039.699,
+"read_busy": 64.742,
+"reads": 181,
+"router_ready": 1014.566,
+"wait_end": 1039.805,
+"needed": 216
+},
+{
+"layer": 20,
+"read_start": 1033.853,
+"read_end": 1100.112,
+"read_busy": 66.259,
+"reads": 180,
+"router_ready": 1073.34,
+"wait_end": 1100.213,
+"needed": 217
+},
+{
+"layer": 21,
+"read_start": 1095.22,
+"read_end": 1157.431,
+"read_busy": 62.211,
+"reads": 179,
+"router_ready": 1133.535,
+"wait_end": 1157.525,
+"needed": 205
+},
+{
+"layer": 22,
+"read_start": 1152.672,
+"read_end": 1217.571,
+"read_busy": 64.9,
+"reads": 191,
+"router_ready": 1190.582,
+"wait_end": 1217.653,
+"needed": 228
+},
+{
+"layer": 23,
+"read_start": 1212.697,
+"read_end": 1277.129,
+"read_busy": 64.432,
+"reads": 188,
+"router_ready": 1251.703,
+"wait_end": 1277.252,
+"needed": 227
+},
+{
+"layer": 24,
+"read_start": 1272.342,
+"read_end": 1333.224,
+"read_busy": 60.882,
+"reads": 183,
+"router_ready": 1311.037,
+"wait_end": 1333.338,
+"needed": 229
+},
+{
+"layer": 25,
+"read_start": 1328.624,
+"read_end": 1392.256,
+"read_busy": 63.632,
+"reads": 187,
+"router_ready": 1366.251,
+"wait_end": 1392.355,
+"needed": 228
+},
+{
+"layer": 26,
+"read_start": 1387.604,
+"read_end": 1448.968,
+"read_busy": 61.363,
+"reads": 189,
+"router_ready": 1426.182,
+"wait_end": 1449.078,
+"needed": 222
+},
+{
+"layer": 27,
+"read_start": 1444.379,
+"read_end": 1510.909,
+"read_busy": 66.53,
+"reads": 189,
+"router_ready": 1482.677,
+"wait_end": 1511.006,
+"needed": 237
+},
+{
+"layer": 28,
+"read_start": 1506.095,
+"read_end": 1566.332,
+"read_busy": 60.237,
+"reads": 179,
+"router_ready": 1544.525,
+"wait_end": 1566.42,
+"needed": 232
+},
+{
+"layer": 29,
+"read_start": 1561.733,
+"read_end": 1620.992,
+"read_busy": 59.259,
+"reads": 184,
+"router_ready": 1599.711,
+"wait_end": 1621.068,
+"needed": 234
+},
+{
+"layer": 30,
+"read_start": 1616.479,
+"read_end": 1678.903,
+"read_busy": 62.425,
+"reads": 182,
+"router_ready": 1654.573,
+"wait_end": 1678.999,
+"needed": 240
+},
+{
+"layer": 31,
+"read_start": 1674.186,
+"read_end": 1734.042,
+"read_busy": 59.856,
+"reads": 186,
+"router_ready": 1712.778,
+"wait_end": 1734.156,
+"needed": 232
+},
+{
+"layer": 32,
+"read_start": 1729.768,
+"read_end": 1792.4,
+"read_busy": 62.632,
+"reads": 184,
+"router_ready": 1769.149,
+"wait_end": 1792.527,
+"needed": 238
+},
+{
+"layer": 33,
+"read_start": 1787.576,
+"read_end": 1847.944,
+"read_busy": 60.368,
+"reads": 185,
+"router_ready": 1827.12,
+"wait_end": 1848.072,
+"needed": 237
+},
+{
+"layer": 34,
+"read_start": 1843.744,
+"read_end": 1907.994,
+"read_busy": 64.251,
+"reads": 186,
+"router_ready": 1882.56,
+"wait_end": 1908.119,
+"needed": 240
+},
+{
+"layer": 35,
+"read_start": 1903.131,
+"read_end": 1962.566,
+"read_busy": 59.435,
+"reads": 184,
+"router_ready": 1942.848,
+"wait_end": 1962.678,
+"needed": 239
+},
+{
+"layer": 36,
+"read_start": 1958.138,
+"read_end": 2020.807,
+"read_busy": 62.669,
+"reads": 189,
+"router_ready": 1997.195,
+"wait_end": 2020.947,
+"needed": 237
+},
+{
+"layer": 37,
+"read_start": 2016.3,
+"read_end": 2078.978,
+"read_busy": 62.678,
+"reads": 183,
+"router_ready": 2056.367,
+"wait_end": 2079.087,
+"needed": 237
+},
+{
+"layer": 38,
+"read_start": 2074.228,
+"read_end": 2139.527,
+"read_busy": 65.299,
+"reads": 193,
+"router_ready": 2113.593,
+"wait_end": 2139.647,
+"needed": 240
+},
+{
+"layer": 39,
+"read_start": 2135.05,
+"read_end": 2199.508,
+"read_busy": 64.459,
+"reads": 191,
+"router_ready": 2173.828,
+"wait_end": 2199.619,
+"needed": 239
+},
+{
+"layer": 40,
+"read_start": 2195.116,
+"read_end": 2257.415,
+"read_busy": 62.298,
+"reads": 189,
+"router_ready": 2233.258,
+"wait_end": 2257.53,
+"needed": 239
+},
+{
+"layer": 41,
+"read_start": 2252.847,
+"read_end": 2315.185,
+"read_busy": 62.338,
+"reads": 188,
+"router_ready": 2290.959,
+"wait_end": 2315.275,
+"needed": 238
+},
+{
+"layer": 42,
+"read_start": 2310.451,
+"read_end": 2373.817,
+"read_busy": 63.366,
+"reads": 189,
+"router_ready": 2349.049,
+"wait_end": 2373.922,
+"needed": 246
+},
+{
+"layer": 43,
+"read_start": 2369.118,
+"read_end": 2432.274,
+"read_busy": 63.156,
+"reads": 191,
+"router_ready": 2407.705,
+"wait_end": 2432.354,
+"needed": 246
+},
+{
+"layer": 44,
+"read_start": 2427.743,
+"read_end": 2490.12,
+"read_busy": 62.377,
+"reads": 189,
+"router_ready": 2465.807,
+"wait_end": 2490.211,
+"needed": 245
+},
+{
+"layer": 45,
+"read_start": 2485.772,
+"read_end": 2548.614,
+"read_busy": 62.843,
+"reads": 190,
+"router_ready": 2523.731,
+"wait_end": 2548.703,
+"needed": 234
+},
+{
+"layer": 46,
+"read_start": 2543.985,
+"read_end": 2606.945,
+"read_busy": 62.96,
+"reads": 188,
+"router_ready": 2581.959,
+"wait_end": 2607.027,
+"needed": 232
+},
+{
+"layer": 47,
+"read_start": 2602.264,
+"read_end": 2662.463,
+"read_busy": 60.199,
+"reads": 175,
+"router_ready": 2640.633,
+"wait_end": 2662.568,
+"needed": 227
+},
+{
+"layer": 48,
+"read_start": 2657.687,
+"read_end": 2709.428,
+"read_busy": 51.74,
+"reads": 151,
+"router_ready": 2697.277,
+"wait_end": 2709.533,
+"needed": 140
+}
+]
+}

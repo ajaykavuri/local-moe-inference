@@ -13,7 +13,7 @@ C="configs/flint.yaml"; spec=spec_from_config(C); man=json.loads(manifest_path_f
 N=32; tk=g["tokens"].tolist(); routes=g["decode_experts"][:N]
 need=sum(len(np.unique(routes[:,l])) for l in range(47)); print("distinct experts for", N, "tokens:", need, f"= {need*1.376e-3:.1f} GB")
 with MemWatch(max_footprint=int(11*2**30), max_swap_growth=2**30) as w:
-    eng=build_engine(spec,"cached",man,cache_cfg=CacheConfig(need+400,256,policy="lru",phase_mode="separate"),store=PackedStore(default_out(C),ckpt_path=spec.path,nocache=True))
+    eng=build_engine(spec,"cached",man,prefill_order="chunk",cache_cfg=CacheConfig(need+400,256,policy="lru",phase_mode="separate"),store=PackedStore(default_out(C),ckpt_path=spec.path,nocache=True))
     rt=eng.runtime; lm=eng.lm
     junk=mx.random.normal((768,768)); mx.eval(junk)
     def busy_unit(): return mx.sum(junk@junk)

@@ -1,0 +1,11 @@
+# Acceptance limits for lossy options. Written on 2026-12-04, BEFORE any compressed-KV quality number existed (S3.4).
+# Everything that is not listed here must be bit-exact.
+
+kv_compression:
+  # Every figure is compared with BF16 KV on the same engine, same prompts, same 512-token chunks.
+  # A configuration is REJECTED if it breaks any one of these.
+  max_perplexity_increase: 0.01        # relative: ppl / ppl_bf16 - 1, 32k tokens of WikiText-2 as one context
+  min_top1_agreement: 0.97             # teacher-forced: share of positions with the same most likely next token
+  max_extra_retrieval_failures: 0      # long-context questions answered right with BF16 and wrong with this configuration
+  # Reported, not a limit: where free-running greedy output first differs. One flipped token changes everything after it,
+  # so the count says little about quality.

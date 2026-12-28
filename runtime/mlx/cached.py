@@ -65,6 +65,55 @@ class SlotPool:
         a = self.arrays[role]
         return a.view(mx.bfloat16) if role in self.bf16 else a
 
+    def _views(self) -> None:
+        for r, a in self.arrays.items():
+            self.host[r] = h = np.asarray(a)
+            if not (h.flags.writeable and not h.flags.owndata):
+                raise RuntimeError(f"pool tensor {r} is not exposed as a writable zero-copy view")
+
+    def resize(self, n_slots: int) -> None:
+        """FREE the old tensors, then allocate tensors of `n_slots` rows (contents undefined: the caller re-reads what it keeps).
+        Growing and shrinking alike never hold the old and the new pool at once: a copy would briefly need both, ~12 GB to grow from
+        4 to 8.3 GB, which is the spike an adaptive budget exists to avoid (it tripped the golden test's watchdog). The `arrays` and
+        `host` dicts are updated in place, so the I/O pools that write through them follow. Nothing may be in flight."""
+        if n_slots != self.n_slots:
+            shapes = {r: (self.arrays[r].shape[1:], self.arrays[r].dtype) for r in self.roles}
+            for r in self.roles:
+                self.host[r] = self.arrays[r] = None
+            mx.clear_cache()
+            for r in self.roles:
+                self.arrays[r] = mx.zeros((n_slots, *shapes[r][0]), dtype=shapes[r][1])
+            mx.eval(list(self.arrays.values()))
+        self._views()
+        mx.clear_cache()
+        self.n_slots = n_slots
+        self.nbytes = self.expert_nbytes * n_slots
+
+    def unload(self) -> int:
+        """Give the memory back until `load`. Contents are lost; nothing may be in flight or read by the GPU. Returns the bytes freed."""
+        freed = self.nbytes
+        if freed:
+            self._shapes = {r: (a.shape, a.dtype) for r, a in self.arrays.items()}
+            for r in self.roles:
+                self.host[r] = self.arrays[r] = None
+            mx.clear_cache()
+            self.nbytes = 0
+        return freed
+
+    def load(self, n_slots: int | None = None) -> None:
+        """Undo `unload`, with `n_slots` rows if given (contents undefined). No-op if already loaded at that size. The `host` dict is
+        updated in place, so I/O pools that write through it follow."""
+        n_slots = self.n_slots if n_slots is None else n_slots
+        if self.nbytes and n_slots != self.n_slots:
+            self.unload()
+        if not self.nbytes:
+            self.n_slots = n_slots
+            for r, (shape, dtype) in self._shapes.items():
+                self.arrays[r] = mx.zeros((n_slots, *shape[1:]), dtype=dtype)
+            mx.eval(list(self.arrays.values()))
+            self._views()
+            self.nbytes = self.expert_nbytes * self.n_slots
+
 
 @dataclass
 class CacheStats:
@@ -78,6 +127,13 @@ class CacheStats:
     prefetch_wait_ns: int = 0      # main thread blocked on in-flight prefetches it needed
     compact_calls: int = 0         # sorted-path calls that gathered a compact copy
     pool_calls: int = 0            # calls computed straight from the pool (no weight copy)
+    resizes: int = 0               # adaptive budget: cache size changes
+    restore_reads: int = 0         # ... experts re-read from SSD after a shrink
+    resize_ns: int = 0             # ... time spent resizing (main thread blocked)
+    stage_wasted_bytes: int = 0    # layer-major prefill: read ahead, then not selected by the router
+    stage_busy_ns: int = 0         # ... time with at least one SSD read in flight (union of the reads)
+    stage_layers: int = 0          # ... MoE layers processed
+    stage_layers_waited: int = 0   # ... MoE layers whose experts were not all there when routing finished
     per_phase: dict = field(default_factory=dict)
 
     def as_dict(self) -> dict:
@@ -89,7 +145,9 @@ class CacheRuntime:
 
     def __init__(self, spec, store, cfg: CacheConfig, phase_ref: dict, *, predictor=None, prefetch_m: int = 8,
                  io_workers: int = 16, record_events: bool = False, overlap: bool = True,
-                 min_score: float = 0.0, wait_mode: str = "auto"):
+                 min_score: float = 0.0, wait_mode: str = "auto", prefetch_early: bool | None = None):
+        """prefetch_early: predict and submit the next layer's reads right behind this layer's demand reads, instead of after they
+        finished. Default: on for the activation predictor, off for the n-gram tables (as measured in Sprint 2)."""
         from storage.io.aio import IOPool
 
         if prefetch_m > 0 and predictor is not None and cfg.prefetch_slots < prefetch_m:
@@ -107,6 +165,8 @@ class CacheRuntime:
         self.io = IOPool(store, self.pool.host, workers=io_workers)
         self.predictor = predictor
         self.M = prefetch_m if predictor is not None else 0
+        self.from_x = getattr(predictor, "from_activations", False)      # predicts from the router input, not from past routes
+        self.early = self.from_x if prefetch_early is None else prefetch_early
         self.stats = CacheStats()
         self.pending: dict[int, object] = {}     # key -> Future of an in-flight prefetch
         self.read_log: list = [] if record_events else None
@@ -123,13 +183,13 @@ class CacheRuntime:
 
     # ------------------------------------------------------------------ waiting for reads
     def _resolve_wait_mode(self) -> None:
-        """Per request: "auto" keeps the GPU warm on AC power and sleeps on battery. With the GPU warm, prefetch
-        slowed decode down at both cache sizes tested, so "auto" also turns prefetch off then. An explicit "warm" or "block"
-        leaves prefetch as configured."""
+        """Per request: "auto" keeps the GPU warm on AC power and sleeps on battery. With the GPU warm, n-gram prefetch
+        slowed decode down at both cache sizes tested, so "auto" also turns that off then; prefetch from activations stays on
+        (reports/sprint3_predictors.md). An explicit "warm" or "block" leaves prefetch as configured."""
         from common.sysinfo import on_ac_power
 
         self.active_wait = self.wait_mode if self.wait_mode != "auto" else ("warm" if on_ac_power() else "block")
-        self.prefetch_on = self.M > 0 and not (self.wait_mode == "auto" and self.active_wait == "warm")
+        self.prefetch_on = self.M > 0 and (self.from_x or not (self.wait_mode == "auto" and self.active_wait == "warm"))
 
     def wait(self, futs) -> None:
         """Decode only: while reads are in flight, optionally keep the GPU busy with tiny throwaway kernels.
@@ -176,6 +236,30 @@ class CacheRuntime:
         self._drain()
         self.io.close()
 
+    def resize(self, capacity_slots: int) -> dict:
+        """Change the expert cache to `capacity_slots`, between two steps of generation. The pool is freed and reallocated, and the
+        experts that stay are re-read from SSD (~0.2 s per GB kept), so memory never holds two pools. Waits for every read first, so no read writes into a slot that moves. Waiting for the GPU is
+        defensive: today's callers resize right after a token or a request was fully evaluated, and MLX keeps a replaced tensor alive
+        while a queued kernel still uses it (a test that drops the wait cannot tell, which is why this says so here)."""
+        t0 = time.perf_counter_ns()
+        mx.synchronize()
+        self._drain()
+        self.cache.release()
+        old = self.cfg.capacity_slots
+        keep = self.cache.resize(capacity_slots)
+        self.pool.resize(self.cfg.total_slots)
+        restored = 0
+        if capacity_slots != old:
+            items = [(*divmod(k, self.E), slot) for k, (_, slot) in self.cache.where.items()]
+            for r in self.io.read_now(items, "demand"):
+                self.stats.bytes_read += r.nbytes
+            restored = len(items)
+        dt = time.perf_counter_ns() - t0
+        self.stats.resizes += 1
+        self.stats.restore_reads += restored
+        self.stats.resize_ns += dt
+        return {"old_slots": old, "new_slots": capacity_slots, "kept": len(keep), "restored": restored, "ms": dt / 1e6}
+
     # ------------------------------------------------------------------ prefetch bookkeeping
     def _finish_prefetch(self, k, fut, ok):
         self.pending.pop(k, None)
@@ -221,10 +305,16 @@ class CacheRuntime:
                 self.cache.prefetch_cancel(l, e)
                 self._finish_prefetch(k, fut, False)
 
-    def _predict_next(self, pos: int, routes: np.ndarray):
+    def _next(self, pos: int) -> int:
+        return pos + 1 if pos + 1 < len(self.moe) else 0        # after the last layer: layer 0 of the next token
+
+    def _predict_next(self, pos: int, routes: np.ndarray, logits=None):
         """After layer `pos` of the current decode token routed: predict + prefetch the next MoE
         layer (or layer 0 of the next token after the last layer)."""
         p = self.predictor
+        if self.from_x:
+            t = self._next(pos)
+            return self._issue_prefetch(t, p.score(t, np.array(logits)))
         L = len(self.moe)
         self.cur[pos] = routes
         if pos + 1 < L:
@@ -247,6 +337,10 @@ class CacheRuntime:
         layer = mod.layer
         phase = self.phase.get("phase", "decode")
         t0 = time.perf_counter_ns()
+        ahead = self.prefetch_on and phase == "decode"
+        logits = self.predictor.logits(self._next(self.pos[layer]), x) if ahead and self.from_x else None
+        if logits is not None:
+            mx.eval(indices, logits)                  # one evaluation: the prediction does not add a sync
         ids = np.array(indices)                       # sync: GPU finished everything up to this router
         st.sync_ns += time.perf_counter_ns() - t0
         self._reap()
@@ -262,8 +356,14 @@ class CacheRuntime:
         t_sync_end = time.perf_counter_ns()
         ph["sync_ns"] += t_sync_end - t0
 
+        if self.pending:                              # queued reads this layer turned out not to need: out of the way first
+            self._cancel_stale(layer, set(int(e) for e in uniq))
+        early_futs = []
+        if ahead and self.early:
+            early_futs = [self.io.submit(layer, e, s, "demand") for e, s in plan.reads]
+            self._predict_next(self.pos[layer], ids.reshape(-1).astype(np.int64), logits)
         # experts whose prefetch is still in flight: wait (never read twice); demand-read on failure
-        reads = list(plan.reads)
+        reads = [] if early_futs else list(plan.reads)
         if plan.waits:
             tw = time.perf_counter_ns()
             slot_of = dict(zip(plan.experts, plan.slots))
@@ -284,9 +384,10 @@ class CacheRuntime:
                     reads.append((e, slot_of[e]))
             st.prefetch_wait_ns += time.perf_counter_ns() - tw
             ph["prefetch_wait_ns"] += time.perf_counter_ns() - tw
-        if reads:
+        if reads or early_futs:
             tr = time.perf_counter_ns()
-            res = self.io.read_now([(layer, e, s) for e, s in reads], "demand", wait=self.wait)
+            futs = early_futs + [self.io.submit(layer, e, s, "demand") for e, s in reads]
+            res = self.io.gather(futs, wait=self.wait)
             st.io_wait_ns += time.perf_counter_ns() - tr
             ph["io_wait_ns"] += time.perf_counter_ns() - tr
             st.demand_reads += len(res)
@@ -295,11 +396,9 @@ class CacheRuntime:
                 st.bytes_read += r.nbytes
             if self.read_log is not None:
                 self.read_log.extend(res)
-        if self.pending:
-            self._cancel_stale(layer, set(int(e) for e in uniq))
         if self.events is not None:   # per-call timeline record (S2.7 I/O timeline)
             self.events.append((t0, -1, "call", layer * self.E, phase, t_sync_end, time.perf_counter_ns(),
-                                len(uniq), len(reads), len(plan.waits)))
+                                len(uniq), len(early_futs) + len(reads), len(plan.waits)))
         out = self._compute(mod, x, ids, plan, args, kwargs)
         if self.overlap and phase == "decode":
             # Launch this layer's expert kernels now; the host then predicts / submits next-layer reads (or
@@ -307,15 +406,18 @@ class CacheRuntime:
             # pinned until the next sync. Applied with AND without a predictor, so that prefetch is
             # compared against a baseline that differs only in prefetching.
             mx.async_eval(out)
-        if self.prefetch_on and phase == "decode":
-            self._predict_next(self.pos[layer], ids.reshape(-1).astype(np.int64))
+        if ahead:
+            if not self.early:
+                self._predict_next(self.pos[layer], ids.reshape(-1).astype(np.int64), logits)
         elif phase == "prefill":
             # temporal context for the first decode token: the prompt's last (two) routed rows
-            flat = ids.reshape(-1, ids.shape[-1])
-            pos = self.pos[layer]
-            self.prev[pos] = flat[-1].astype(np.int64)
-            self.prev2[pos] = flat[-2].astype(np.int64) if len(flat) >= 2 else None
+            self.note_prompt_routes(self.pos[layer], ids)
         return out
+
+    def note_prompt_routes(self, pos: int, ids: np.ndarray) -> None:
+        flat = ids.reshape(-1, ids.shape[-1])
+        self.prev[pos] = flat[-1].astype(np.int64)
+        self.prev2[pos] = flat[-2].astype(np.int64) if len(flat) >= 2 else None
 
     def _compute(self, mod, x, ids, plan, args, kwargs):
         lut = np.zeros(self.E, dtype=ids.dtype)
@@ -328,7 +430,11 @@ class CacheRuntime:
             rows = mx.array(np.asarray(plan.slots, dtype=np.uint32))
             w = {r: self.pool.tensor(r)[rows] for r in self.pool.roles}
             lut[plan.experts] = np.arange(len(plan.experts), dtype=ids.dtype)
-        idx = mx.array(lut[ids])
+        return self.apply(mod, w, x, mx.array(lut[ids]), args, kwargs)
+
+    @staticmethod
+    def apply(mod, w: dict, x, idx, args=(), kwargs={}):
+        """Run the upstream SwitchGLU with weight tensors `w` (role -> [n, ...]) and row indices `idx`."""
         inner = mod._inner
         try:
             for p in ("gate_proj", "up_proj", "down_proj"):

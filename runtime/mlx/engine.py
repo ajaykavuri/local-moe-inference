@@ -11,7 +11,7 @@ Modes:
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import mlx.core as mx
 import numpy as np
@@ -36,6 +36,9 @@ class Engine:
     load_s: float = 0.0
     prev_wired_limit: int | None = None
     runtime: object | None = None      # CacheRuntime in "cached" mode
+    kv: object | None = None           # KVConfig: how attention keys/values are stored (None = BF16, exact)
+    budget: object | None = None       # BudgetManager (runtime/mlx/budget.py): adaptive expert-cache size
+    prefiller: object | None = None    # LayerMajorPrefill when prefill_order == "layer"
 
 
 DEFAULT_MLX_CACHE_LIMIT = 512 * 2**20
@@ -45,15 +48,25 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
                  nocache: bool = True, budget_bytes: int = 0, verify: str = "auto",
                  mlx_cache_limit: int | None = DEFAULT_MLX_CACHE_LIMIT, cache_cfg=None, predictor=None,
                  prefetch_m: int = 8, io_workers: int = 16, store=None, record_events: bool = False,
-                 overlap: bool = True, prefetch_min_score: float = 0.0, wait_mode: str = "auto") -> Engine:
+                 overlap: bool = True, prefetch_min_score: float = 0.0, wait_mode: str = "auto",
+                 prefill_order: str | None = None, prefill_hot=None, prefill_ahead_min_tokens: int | None = None,
+                 kv=None, prefetch_early: bool | None = None) -> Engine:
     """mlx_cache_limit: cap on MLX's freed-buffer cache in offload modes. Slot tensors have a
     different size on nearly every call, so uncapped the allocator cache grows ~0.25 GB per MoE
     layer during prefill (measured: 8 GiB by layer 28 of one 512-token chunk); 512 MiB keeps a
-    512-token prefill at ~2.3 GiB footprint."""
+    512-token prefill at ~2.3 GiB footprint.
+    prefill_order: "layer" (default in "cached" mode) = all chunks through each layer, with two whole-layer
+    staging buffers (runtime/mlx/prefill.py), and prompts never change the decode cache, whatever
+    cache_cfg.phase_mode says; "chunk" = each chunk through all layers. Same outputs.
+    kv: KVConfig or preset name (runtime/mlx/kv.py). Anything but None / "bf16" is lossy."""
     from mlx_vlm.utils import load_model
 
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}")
+    if prefill_order is None:
+        prefill_order = "layer" if mode == "cached" else "chunk"
+    if prefill_order not in ("chunk", "layer") or (prefill_order == "layer" and mode != "cached"):
+        raise ValueError("prefill_order must be 'chunk', or 'layer' in cached mode")
     if mlx_cache_limit is not None:
         mx.set_cache_limit(mlx_cache_limit)
     # Pin MLX allocations in RAM. Without this, loading the 16.6 GB resident model on a 24 GB Mac made
@@ -63,7 +76,9 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
     t0 = time.perf_counter()
     model = load_model(spec.path, lazy=True)
     lm = model.language_model
-    eng = Engine(spec=spec, lm=lm, mode=mode)
+    from runtime.mlx.kv import resolve
+
+    eng = Engine(spec=spec, lm=lm, mode=mode, kv=resolve(kv))
     eng.prev_wired_limit = prev_wired
     if mode != "resident":
         if manifest is None:
@@ -75,9 +90,19 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
 
             if cache_cfg is None:
                 raise ValueError("cached mode needs cache_cfg (cache.manager.CacheConfig)")
+            if prefill_order == "layer":
+                # The ring staged whole prefill calls (up to 256 experts) in chunk order. Layer-major prefill has its own buffers, so
+                # the ring only holds experts of single decode calls that the cache did not admit: 48 slots, not 256, saves 0.29 GB.
+                cache_cfg = replace(cache_cfg, ring_slots=min(cache_cfg.ring_slots, 8 * spec.top_k))
             eng.runtime = CacheRuntime(spec, eng.store, cache_cfg, eng.phase, predictor=predictor,
                                        prefetch_m=prefetch_m, io_workers=io_workers, record_events=record_events,
-                                       overlap=overlap, min_score=prefetch_min_score, wait_mode=wait_mode)
+                                       overlap=overlap, min_score=prefetch_min_score, wait_mode=wait_mode,
+                                       prefetch_early=prefetch_early)
+            if prefill_order == "layer":
+                from runtime.mlx.prefill import LayerMajorPrefill
+
+                kw = {} if prefill_ahead_min_tokens is None else {"ahead_min_tokens": prefill_ahead_min_tokens}
+                eng.prefiller = LayerMajorPrefill(eng.runtime, hot=prefill_hot, **kw)
             quant = {p: spec.proj_quant(spec.moe_layers[0], p) for p in ("gate_proj", "up_proj", "down_proj")}
             for l in spec.moe_layers:
                 lm.model.layers[l].mlp.switch_mlp = CachedSwitchGLU(l, eng.runtime, spec.num_experts, cfg["hidden_size"],
@@ -130,6 +155,10 @@ def _materialize_by_shard(lm, spec: FlintSpec) -> None:
 
 def close_engine(eng: Engine) -> None:
     """Release file descriptors and MLX buffers held by an engine."""
+    if eng.prefiller is not None:
+        mx.synchronize()
+        eng.prefiller.close()
+        eng.prefiller = None
     if eng.runtime is not None:
         eng.runtime.close()
         eng.runtime = None
@@ -156,6 +185,7 @@ class GenResult:
     hit_eos: bool
     kv_bytes: int = 0               # attention KV cache bytes at the end of generation
     decode_t_ns: list = field(default_factory=list)  # perf_counter_ns at the end of each decode step
+    kv: list | None = None          # with keep_kv: the attention caches, to continue the conversation
 
     @property
     def tpot_s(self) -> float:
@@ -168,25 +198,35 @@ def _logits_last(lm, h) -> mx.array:
 
 
 def generate(eng: Engine, prompt_ids: list[int], max_new_tokens: int, *, prefill_chunk: int = 512,
-             topk: int = 8, stop_on_eos: bool = False, record_routes: bool = True) -> GenResult:
-    """Greedy generation. The route hook (if any) is always removed again, even on exceptions or a
+             topk: int = 8, stop_on_eos: bool = False, record_routes: bool = True, kv: list | None = None,
+             keep_kv: bool = False) -> GenResult:
+    """Greedy generation. To continue a conversation, pass the previous result's `kv` (from keep_kv=True) and only
+    the NEW tokens; the last generated token was never fed to the model, so it is the first of them. `kv` is
+    updated in place. The route hook (if any) is always removed again, even on exceptions or a
     MemWatch interrupt, so engines can be reused across requests without accumulating wrappers."""
     rec = RouteRecorder(eng.spec.moe_layers).install(eng.lm) if record_routes else None
     if eng.runtime is not None:
         eng.runtime.on_request_start()
+    if eng.budget is not None:
+        eng.budget.tick(where="request")       # before a new prompt: nothing running
     try:
-        return _generate(eng, rec, prompt_ids, max_new_tokens, prefill_chunk, topk, stop_on_eos)
+        return _generate(eng, rec, prompt_ids, max_new_tokens, prefill_chunk, topk, stop_on_eos, kv, keep_kv)
     finally:
         if eng.runtime is not None:
             mx.synchronize()            # no kernel may still read a slot before pins are dropped
+            if eng.prefiller is not None:
+                eng.prefiller.reset()   # no-op unless prefill was interrupted
             eng.runtime.on_request_end()
         if rec is not None:
             rec.uninstall()
 
 
-def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk, stop_on_eos) -> GenResult:
+def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk, stop_on_eos, kv=None, keep_kv=False) -> GenResult:
     lm = eng.lm
-    cache = lm.make_cache()
+    from runtime.mlx.kv import kv_nbytes, make_kv
+
+    cache = make_kv(lm, eng.kv) if kv is None else kv
+    start = int(cache[0].offset)        # tokens already in the conversation
     eos = set(eng.spec.config.get("eos_token_id") or [])
     eos = eos if isinstance(eos, set) else {eos}
 
@@ -208,7 +248,13 @@ def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk,
     t0 = time.perf_counter()
     n_chunks = 0
     h = None
-    for s in range(0, len(prompt_ids), prefill_chunk):
+    if eng.prefiller is not None:
+        eng.phase["phase"] = "prefill"
+        h = eng.prefiller.run(lm, list(prompt_ids), cache, prefill_chunk, rec, start=start)
+        logits = _logits_last(lm, h)
+        mx.eval(logits)
+        n_chunks = -(-len(prompt_ids) // prefill_chunk)
+    for s in range(0, len(prompt_ids) if eng.prefiller is None else 0, prefill_chunk):
         chunk = prompt_ids[s : s + prefill_chunk]
         eng.phase["phase"] = "prefill"
         h = lm.model(mx.array([chunk]), cache=cache)
@@ -216,13 +262,13 @@ def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk,
         logits = _logits_last(lm, h) if last else None
         mx.eval([c.state for c in cache] + ([logits] if last else [h]))
         if rec:
-            rec.flush("prefill", s)
+            rec.flush("prefill", start + s)
         n_chunks += 1
     tok = emit(logits)
     ttft = time.perf_counter() - t0
     hit_eos = tok in eos
 
-    pos = len(prompt_ids)
+    pos = start + len(prompt_ids)
     for _ in range(max_new_tokens - 1):
         if stop_on_eos and hit_eos:
             break
@@ -234,14 +280,52 @@ def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk,
         if rec:
             rec.flush("decode", pos)
         tok = emit(logits)
+        if eng.budget is not None:
+            eng.budget.tick(cache, where="decode")     # the token is evaluated: a safe point for a resize
         steps.append(time.perf_counter() - ts)
         t_ns.append(time.perf_counter_ns())
         hit_eos = hit_eos or tok in eos
         pos += 1
 
     routes = {ph: rec.stacked(ph) for ph in ("prefill", "decode")} if rec else {}
-    kv = sum(a.nbytes for c in cache for a in (c.state if isinstance(c.state, (list, tuple)) else [c.state])
-             if a is not None)
+    kv_bytes = kv_nbytes(cache)
     return GenResult(prompt_ids=list(prompt_ids), tokens=toks, topk_ids=np.stack(tk_ids), topk_logits=np.stack(tk_vals),
                      routes=routes, ttft_s=ttft, decode_step_s=steps, prefill_chunks=n_chunks, hit_eos=hit_eos,
-                     kv_bytes=int(kv), decode_t_ns=t_ns)
+                     kv_bytes=kv_bytes, decode_t_ns=t_ns, kv=cache if keep_kv else None)
+
+
+def score(eng: Engine, ids: list[int], *, prefill_chunk: int = 512) -> tuple[np.ndarray, np.ndarray]:
+    """Teacher-forced pass over `ids`: (negative log-likelihood of ids[1:], most likely next token at the same positions)."""
+    from runtime.mlx.kv import make_kv
+
+    lm, kv = eng.lm, make_kv(eng.lm, eng.kv)
+    if eng.runtime is not None:
+        eng.runtime.on_request_start()
+    try:
+        eng.phase["phase"] = "prefill"
+        starts = range(0, len(ids), prefill_chunk)
+        if eng.prefiller is not None:
+            hs = eng.prefiller.run(lm, list(ids), kv, prefill_chunk, all_hidden=True)
+        else:
+            hs = []
+            for s in starts:
+                hs.append(lm.model(mx.array([ids[s : s + prefill_chunk]]), cache=kv))
+                mx.eval(hs[-1], [c.state for c in kv])
+        nll, top = [], []
+        for s, h in zip(starts, hs):
+            target = mx.array(ids[s + 1 : s + 1 + h.shape[1]])
+            if target.size == 0:
+                continue
+            logits = lm.lm_head(h[0, : target.size].astype(mx.float32))
+            n = mx.logsumexp(logits, axis=-1) - mx.take_along_axis(logits, target[:, None], axis=-1)[:, 0]
+            t = mx.argmax(logits, axis=-1)
+            mx.eval(n, t)                  # one chunk at a time: [512, vocabulary] float32 is 0.3 GB
+            nll.append(np.array(n))
+            top.append(np.array(t))
+        return np.concatenate(nll), np.concatenate(top)
+    finally:
+        if eng.runtime is not None:
+            mx.synchronize()
+            if eng.prefiller is not None:
+                eng.prefiller.reset()
+            eng.runtime.on_request_end()

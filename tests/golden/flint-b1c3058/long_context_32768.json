@@ -1,0 +1,59 @@
+{
+ "hardware": {
+  "model": "Mac16,8",
+  "chip": "Apple M4 Pro",
+  "memsize_bytes": 25769803776,
+  "macos": "27.0.1",
+  "wired_limit_mb": 0
+ },
+ "git": {
+  "sha": "d0132861677821e5af038ad1990c266bf3281913",
+  "dirty": true,
+  "diff_sha256": ""
+ },
+ "versions": {
+  "mlx": "0.32.5",
+  "mlx-metal": "0.32.5",
+  "mlx-vlm": "0.8.2",
+  "numpy": "2.5.5",
+  "transformers": "5.25.0"
+ },
+ "python": "3.13.5",
+ "swap_used_bytes_at_start": 4244242432,
+ "memory_pressure_at_start": "normal",
+ "generator": "E0-ref (layer streaming, upstream mlx-vlm layers)",
+ "model": {
+  "id": "mlx-community/flint-mixed-3-4bit",
+  "revision": "b1c305855ae7c3464813815be4dbd544b22c36aa",
+  "quantization": "mixed-3-4bit (routed experts 3-bit g64; attention/shared/dense 4-bit; embeddings 8-bit; router BF16)"
+ },
+ "prompt_tokens": 32749,
+ "wall_s": 820.6282181739807,
+ "mem": {
+  "peak_rss": 1435664384,
+  "peak_footprint": 4678339056,
+  "peak_mlx_active": 3896833148,
+  "swap_start": 4252631040,
+  "swap_end": 4244242432,
+  "swap_delta": -8388608,
+  "worst_pressure": "warn",
+  "pressure_counts": {
+   "normal": 15075,
+   "warn": 161
+  },
+  "disk_bytes_read": 2218727895040,
+  "n_samples": 15236,
+  "invalid_swap": false
+ },
+ "target_tokens": 32768,
+ "seed": 0,
+ "lines": 1505,
+ "depths": [
+  0.31176524474029743,
+  0.8110171302940548
+ ],
+ "answers": [
+  "15306",
+  "63075"
+ ]
+}

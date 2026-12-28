@@ -28,6 +28,7 @@ def predictor(tiny_spec, refs):
 
 
 def _cached(tiny_spec, tiny_manifest, cfg, **kw):
+    kw.setdefault("prefill_order", "chunk")       # layer-major prefill has its own tests (test_layer_prefill.py)
     return build_engine(tiny_spec, "cached", tiny_manifest, cache_cfg=cfg, **kw)
 
 
@@ -58,7 +59,7 @@ def test_cached_bit_exact(tiny_spec, tiny_manifest, refs, name):
 @pytest.mark.parametrize("mode", ["shared", "separate"])
 def test_cached_with_prefetch_bit_exact(tiny_spec, tiny_manifest, refs, predictor, mode):
     cfg = CacheConfig(12, 16, policy="lru", phase_mode=mode, prefetch_slots=8)
-    e = _cached(tiny_spec, tiny_manifest, cfg, predictor=predictor, prefetch_m=4)
+    e = _cached(tiny_spec, tiny_manifest, cfg, predictor=predictor, prefetch_m=4, wait_mode="block")  # "auto" depends on the charger
     for p, ref in zip(PROMPTS[:N], refs):
         assert_same(generate(e, p, NEW_TOKENS, prefill_chunk=CHUNK), ref)
     pf = e.runtime.cache.prefetch
@@ -113,7 +114,7 @@ def test_all_hit_decode_makes_no_weight_copy(tiny_spec, tiny_manifest, tiny_engi
 
 def test_cached_engine_memory_flat_and_clean(tiny_spec, tiny_manifest, predictor):
     cfg = CacheConfig(20, 16, policy="lrfu", phase_mode="separate", prefetch_slots=8, policy_kw={"lam": 0.999})
-    e = _cached(tiny_spec, tiny_manifest, cfg, predictor=predictor, prefetch_m=4)
+    e = _cached(tiny_spec, tiny_manifest, cfg, predictor=predictor, prefetch_m=4, wait_mode="block")  # "auto" depends on the charger
     active = []
     for i in range(20):
         generate(e, PROMPTS[i % N], 12, prefill_chunk=CHUNK)
