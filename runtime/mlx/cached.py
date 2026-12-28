@@ -24,6 +24,7 @@ GPU to have finished all earlier layers, including every kernel that read those 
 from __future__ import annotations
 
 import time
+from concurrent.futures import wait as wait_futures
 from dataclasses import dataclass, field
 
 import mlx.core as mx
@@ -134,6 +135,8 @@ class CacheStats:
     stage_busy_ns: int = 0         # ... time with at least one SSD read in flight (union of the reads)
     stage_layers: int = 0          # ... MoE layers processed
     stage_layers_waited: int = 0   # ... MoE layers whose experts were not all there when routing finished
+    spec_layers: int = 0           # rolling speculation (branch.py): layers started before their route was read
+    spec_hits: int = 0             # ... whose experts were all resident, so the result was kept
     per_phase: dict = field(default_factory=dict)
 
     def as_dict(self) -> dict:
@@ -145,11 +148,13 @@ class CacheRuntime:
 
     def __init__(self, spec, store, cfg: CacheConfig, phase_ref: dict, *, predictor=None, prefetch_m: int = 8,
                  io_workers: int = 16, record_events: bool = False, overlap: bool = True,
-                 min_score: float = 0.0, wait_mode: str = "auto", prefetch_early: bool | None = None, lookahead=None, lookahead_readers: int = 2):
+                 min_score: float = 0.0, wait_mode: str = "auto", prefetch_early: bool | None = None, lookahead=None, lookahead_readers: int = 2,
+                 warm_queue: bool = False):
         """prefetch_early: predict and submit the next layer's reads right behind this layer's demand reads, instead of after they
         finished. Default: on for the activation predictor, off for the n-gram tables (as measured in Sprint 2).
         lookahead: a prefetch.activation.LookaheadPredictor instead of `predictor`: read for several layers ahead, nearest first, behind the
-        demand reads (off by default; numbers in reports/data/lookahead/)."""
+        demand reads (off by default; numbers in reports/data/lookahead/).
+        warm_queue: see `wait`."""
         from storage.io.aio import IOPool, PriorityIOPool
 
         if lookahead is not None and predictor is not None:
@@ -184,6 +189,8 @@ class CacheRuntime:
         if wait_mode not in WAIT_MODES:
             raise ValueError(f"wait_mode must be one of {WAIT_MODES}")
         self.wait_mode = wait_mode
+        self.warm_queue = warm_queue
+        self.guess: dict[int, list[int]] = {}    # MoE position -> the top_k experts last predicted for it (branch.py's gate)
         self._resolve_wait_mode()
         self._warm = mx.ones((256, 256), dtype=mx.float32)
         mx.eval(self._warm)
@@ -206,8 +213,15 @@ class CacheRuntime:
         Apple M6 and runs a dummy kernel in its baselines; the idea of keeping the GPU busy is theirs.
         Faster but hungrier: 0.31 -> 0.86 J/token (CPU+GPU) at a 3.3 GB cache, so "auto" does it on AC power only.
         Only timing changes: no model value depends on the mode. Polling from the CPU instead (no kernels) was
-        tried and rejected: it made a 1,123-token prefill take 57-108 s, probably by starving the read threads."""
+        tried and rejected: it made a 1,123-token prefill take 57-108 s, probably by starving the read threads.
+        warm_queue: queue the kernels without waiting for them and sleep on the reads instead. Waiting for a kernel takes a full
+        CPU-GPU round trip (~170 us), so on average the reads had been done for ~80 us before the engine noticed."""
         if self.active_wait == "warm" and self.phase.get("phase") == "decode":
+            if self.warm_queue:
+                while True:
+                    mx.async_eval(self._warm @ self._warm)
+                    if not wait_futures(futs, timeout=1e-4).not_done:
+                        return
             while not all(f.done() for f in futs):
                 mx.eval(self._warm @ self._warm)
 
@@ -222,6 +236,7 @@ class CacheRuntime:
         self._resolve_wait_mode()
         self._drain()
         self._reset_routes()
+        self.guess.clear()
         if self.predictor is not None:
             self.predictor.reset_session()
 
@@ -295,7 +310,9 @@ class CacheRuntime:
         """Top-M candidates with predicted membership >= min_score (confidence cutoff, spec §9.4.10:
         low-confidence speculation costs SSD bandwidth that demand reads need)."""
         layer = self.moe[target_pos]
-        for e in self.predictor.top(scores, self.M):
+        top = self.predictor.top(scores, self.M)
+        self.guess[target_pos] = [int(e) for e in top[: self.spec.top_k]]
+        for e in top:
             if scores[e] < self.min_score:
                 break                    # candidates come sorted by score
             e = int(e)
@@ -346,8 +363,22 @@ class CacheRuntime:
 
     def _look_ahead(self, pos: int, logits: np.ndarray) -> None:
         """Predict the next layers from layer `pos`. A layer's new prediction replaces the one made from further away: its queued reads
-        are cancelled or moved, and nearer layers go first."""
-        for h, (t, cand) in enumerate(self.predictor.candidates(pos, logits), 1):
+        are cancelled or moved, and nearer layers go first. logits [H * E], or [T, H * E] for T tokens: a candidate's best probability counts,
+        and the next token's layers are left out, because which of these tokens is the last right one is not known yet."""
+        if logits.ndim == 1:
+            ahead = self.predictor.candidates(pos, logits)
+        else:
+            best: dict[int, dict[int, float]] = {}
+            for row in logits:
+                for t, cand in self.predictor.candidates(pos, row):
+                    if t > pos:
+                        d = best.setdefault(t, {})
+                        for e, p in cand:
+                            d[e] = max(p, d.get(e, 0.0))
+            ahead = [(t, sorted(d.items(), key=lambda c: -c[1])) for t, d in best.items()]
+        for h, (t, cand) in enumerate(ahead, 1):
+            if h == 1:
+                self.guess[t] = [e for e, _ in cand[: self.spec.top_k]]
             layer = self.moe[t]
             base = layer * self.E
             sure = {base + e for e, _ in cand}
@@ -396,17 +427,42 @@ class CacheRuntime:
                 p.observe_token(np.stack(self.prev), np.stack(self.cur))
             self.prev2, self.prev, self.cur = self.prev, self.cur, [None] * L
 
+    def predict(self, layer: int, x):
+        """Lazy scores for the layers after `layer`, from its router input. For activation predictors only."""
+        pos = self.pos[layer]
+        return self.predictor.logits(pos if self.look else self._next(pos), x)
+
     # ------------------------------------------------------------------ the MoE call
     def run(self, mod: "CachedSwitchGLU", x, indices, args, kwargs):
-        st = self.stats
         layer = mod.layer
         phase = self.phase.get("phase", "decode")
         t0 = time.perf_counter_ns()
         ahead = self.prefetch_on and phase == "decode"
-        logits = self.predictor.logits(self.pos[layer] if self.look else self._next(self.pos[layer]), x) if ahead and self.from_x else None
+        logits = self.predict(layer, x) if ahead and self.from_x else None
         if logits is not None:
             mx.eval(indices, logits)                  # one evaluation: the prediction does not add a sync
         ids = np.array(indices)                       # sync: GPU finished everything up to this router
+        plan = self.fetch(layer, ids, logits, phase, ahead, t0)
+        out = self._compute(mod, x, ids, plan, args, kwargs)
+        if self.overlap and phase == "decode":
+            # Launch this layer's expert kernels now; the host then predicts / submits next-layer reads (or
+            # just builds the next layer's graph) while the GPU computes. The slots this call reads stay
+            # pinned until the next sync. Applied with AND without a predictor, so that prefetch is
+            # compared against a baseline that differs only in prefetching.
+            mx.async_eval(out)
+        if ahead:
+            if not self.early:
+                self._predict_next(self.pos[layer], ids.reshape(-1).astype(np.int64), logits)
+        elif phase == "prefill":
+            # temporal context for the first decode token: the prompt's last (two) routed rows
+            self.note_prompt_routes(self.pos[layer], ids)
+        return out
+
+    def fetch(self, layer: int, ids: np.ndarray, logits, phase: str, ahead: bool, t0: int, planned=None):
+        """The host's part of one MoE call, right after its router was read back (`t0`: when waiting for it began): bookkeeping, demand
+        reads, early prefetches, and waiting until every expert of the call is in its slot. Returns the CallPlan.
+        planned(plan): called once the slots are final and the reads are under way, before waiting for them."""
+        st = self.stats
         st.sync_ns += time.perf_counter_ns() - t0
         self._reap()
         self.cache.release()                          # earlier calls' kernels are complete (see docstring)
@@ -433,8 +489,12 @@ class CacheRuntime:
                 self._look_ahead(self.pos[layer], np.array(logits))
             else:
                 self._predict_next(self.pos[layer], ids.reshape(-1).astype(np.int64), logits)
-        # experts whose prefetch is still in flight: wait (never read twice); demand-read on failure
         reads = [] if early_futs else list(plan.reads)
+        if planned is not None:
+            if reads:                                 # not submitted early: start them before the caller's work
+                early_futs, reads = [self.io.submit(layer, e, s, "demand") for e, s in reads], []
+            planned(plan)
+        # experts whose prefetch is still in flight: wait (never read twice); demand-read on failure
         if plan.waits:
             tw = time.perf_counter_ns()
             slot_of = dict(zip(plan.experts, plan.slots))
@@ -475,20 +535,7 @@ class CacheRuntime:
         if self.events is not None:   # per-call timeline record (S2.7 I/O timeline)
             self.events.append((t0, -1, "call", layer * self.E, phase, t_sync_end, time.perf_counter_ns(),
                                 len(uniq), len(early_futs) + len(reads), len(plan.waits)))
-        out = self._compute(mod, x, ids, plan, args, kwargs)
-        if self.overlap and phase == "decode":
-            # Launch this layer's expert kernels now; the host then predicts / submits next-layer reads (or
-            # just builds the next layer's graph) while the GPU computes. The slots this call reads stay
-            # pinned until the next sync. Applied with AND without a predictor, so that prefetch is
-            # compared against a baseline that differs only in prefetching.
-            mx.async_eval(out)
-        if ahead:
-            if not self.early and not self.look:
-                self._predict_next(self.pos[layer], ids.reshape(-1).astype(np.int64), logits)
-        elif phase == "prefill":
-            # temporal context for the first decode token: the prompt's last (two) routed rows
-            self.note_prompt_routes(self.pos[layer], ids)
-        return out
+        return plan
 
     def note_prompt_routes(self, pos: int, ids: np.ndarray) -> None:
         flat = ids.reshape(-1, ids.shape[-1])

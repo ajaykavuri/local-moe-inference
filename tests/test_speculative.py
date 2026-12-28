@@ -116,9 +116,16 @@ def test_self_and_copy_drafters(tiny_spec, tiny_manifest, refs):
 def test_failed_reads_and_flat_memory(tiny_spec, tiny_manifest, refs, lens):  # noqa: F811
     """A failing prefetch falls back to a demand read, a failing demand read leaves a clean engine, and repeated runs do not grow."""
     e = _engine(tiny_spec, tiny_manifest, predictor=lens, prefetch_m=3, prefetch_slots=24, wait_mode="block")
-    real, n = e.store.read_into, {"i": 0}
+    io, real, n = e.runtime.io, e.runtime.io._run, {"demand": 0, "prefetch": 0}
+
+    def flaky(layer, expert, slot, kind, t):            # counted per kind: how many reads are prefetches depends on timing
+        n[kind] += 1
+        if n[kind] % (29 if kind == "demand" else 37) == 0:
+            raise OSError("injected")
+        return real(layer, expert, slot, kind, t)
+
     try:
-        e.runtime.io.store = type("S", (), {"read_into": staticmethod(lambda *a: (_ for _ in ()).throw(OSError("injected")) if _tick(n) % 97 == 0 else real(*a))})()
+        io._run = flaky
         errors = 0
         for i in range(12):
             d = Scripted(i)
@@ -128,8 +135,7 @@ def test_failed_reads_and_flat_memory(tiny_spec, tiny_manifest, refs, lens):  # 
             except OSError:
                 errors += 1
             assert not e.runtime.pending and not e.runtime.cache.pins and not RowLinear.on
-        assert 0 < errors < 12
-        e.runtime.io.store = e.store
+        assert 0 < errors < 12 and n["prefetch"] > 37, (errors, n)
     finally:
         close_engine(e)
     e = _engine(tiny_spec, tiny_manifest)
@@ -144,11 +150,6 @@ def test_failed_reads_and_flat_memory(tiny_spec, tiny_manifest, refs, lens):  # 
         assert max(active[8:]) - min(active[8:]) < 2**20, active
     finally:
         close_engine(e)
-
-
-def _tick(n):
-    n["i"] += 1
-    return n["i"]
 
 
 @pytest.mark.synthetic

@@ -373,7 +373,7 @@ def generate_speculative(eng, prompt_ids, max_new_tokens: int, drafter: Drafter,
                          prefill_chunk: int = 512, topk: int = 8, record_routes: bool = True, stop_on_eos: bool = False):
     """Greedy generation; tokens, logits, routes and router weights equal those of `engine.generate` (same GenResult). Its `spec` attribute
     holds the SpecStats. decode_step_s has one entry per GENERATED token: a pass's time is shared equally by the tokens it produced."""
-    from runtime.mlx.engine import GenResult, _logits_last
+    from runtime.mlx.engine import GenResult, _decode_settings, _logits_last
     from runtime.mlx.kv import kv_nbytes, resolve
     from runtime.mlx.routing import RouteRecorder
 
@@ -421,7 +421,7 @@ def generate_speculative(eng, prompt_ids, max_new_tokens: int, drafter: Drafter,
             t2 = time.perf_counter_ns()
             r0, T = rt.stats.demand_reads + rt.cache.prefetch["used"], 1 + len(d)
             rb = Rollback(kv) if T > 1 else None
-            with exact_rows():
+            with exact_rows(), _decode_settings(eng):
                 h, cap = block_forward(lm, [toks[-1], *d], kv, drafter.capture, rb, rec._on_route if rec else None)
                 nxt, ids, vals = emit(lm.lm_head(h.astype(mx.float32))[0])
             n = 0

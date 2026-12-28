@@ -142,10 +142,13 @@ class LookaheadPredictor:
         return sum(m.nbytes for m in self.maps) + sum(o.nbytes for o in self.offset) + self.bias.nbytes
 
     def logits(self, source: int, x):
-        """Lazy GPU array [H * E] from the router input x [..., d] of MoE layer position `source`."""
+        """Lazy GPU array [H * E] from the router input x [..., d] of MoE layer position `source`; [T, H * E] for T > 1 tokens."""
         import mlx.core as mx
 
-        return (self.maps[source] @ x.reshape(-1, x.shape[-1])[-1].astype(mx.bfloat16)).astype(mx.float32) + self.offset[source]
+        x = x.reshape(-1, x.shape[-1]).astype(mx.bfloat16)
+        if len(x) > 1:
+            return (x @ self.maps[source].T).astype(mx.float32) + self.offset[source]
+        return (self.maps[source] @ x[0]).astype(mx.float32) + self.offset[source]
 
     def candidates(self, source: int, logits: np.ndarray) -> list[tuple[int, list[tuple[int, float]]]]:
         """[(target layer position, [(expert, probability), ...] best first)] for horizon 1, 2, ..."""

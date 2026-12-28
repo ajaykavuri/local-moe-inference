@@ -172,3 +172,26 @@ def test_perfect_look_ahead_saves_time_and_nothing_is_read_twice():
     r = {n: simulate(ds, ["r"], cand, p, **kw) for n, p in (("none", Policy(slots=0)), ("one", Policy((0.5,), 2, 3, 12)), ("three", Policy((0.5,) * 3, 2, 3, 12)))}
     assert r["none"]["reads"] == r["one"]["reads"] == r["three"]["reads"] == 12
     assert r["three"]["wait_ms"] < r["one"]["wait_ms"] < r["none"]["wait_ms"]
+
+
+@pytest.mark.parametrize("options", [{}, {"warm_queue": True, "decode_buffer_mb": 1 << 20, "decode_switch_us": 20, "wait_mode": "warm"}])
+def test_with_speculative_decoding_and_rolling_steps(tiny_spec, tiny_manifest, tiny_engines, look, options):
+    """Every Sprint 4 option together: several tokens per pass, then one-token steps that guess residency."""
+    from runtime.mlx.branch import RollingDecode
+    from runtime.mlx.speculative import generate_speculative
+    from tests.test_speculative import Scripted
+
+    e = _engine(tiny_spec, tiny_manifest, look((0.0, 0.3)), slots=30, **options)
+    try:
+        for i, p in enumerate(PROMPTS[:10]):
+            ref = generate(tiny_engines["resident"], p, NEW_TOKENS, prefill_chunk=CHUNK)
+            d = Scripted(i)
+            d.script(ref.tokens)
+            assert_same(generate_speculative(e, p, NEW_TOKENS, d, k=4, prefill_chunk=CHUNK), ref)
+            assert not e.runtime.pending and not e.runtime.cache.pins and not e.runtime.cache.inflight
+        assert e.runtime.cache.prefetch["used"] > 0
+        e.rolling = RollingDecode(e.runtime, gate="predicted")
+        _check(e, tiny_engines, PROMPTS[:10])
+        assert e.runtime.stats.spec_layers > 0
+    finally:
+        close_engine(e)

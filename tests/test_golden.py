@@ -108,6 +108,10 @@ CACHED = {
     # reads for two layers ahead, two readers, sorted queue (off by default in the engine)
     "3gb-look-ahead-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="look-ahead",
                                   prefill_order="layer", prefill_ahead_min_tokens=129),
+    # Sprint 4: rolling speculation with every decode-loop option on; at this size guesses are both right and wrong within a token
+    "3gb-rolling-speculation-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="activation",
+                                           prefill_order="layer", prefill_ahead_min_tokens=129,
+                                           decode=dict(speculate="always", warm_queue=True, decode_buffer_mb=1 << 20, decode_switch_us=20)),
     # S3.5: the adaptive budget, driven by a scripted memory reading so that the cache grows and shrinks every few tokens whatever
     # the machine's real state is (resizes happen between decode steps and before prompts)
     "adaptive-scripted-resizes-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch=None,
@@ -155,7 +159,7 @@ def cached_engine(request, real_spec, real_manifest):
     cfg = CacheConfig(int(c["budget_gb"] * 1e9 // nb), 256, policy=c["policy"], phase_mode=c["phase_mode"],
                       prefetch_slots=16 if c["prefetch"] else 0)
     # nocache: reading through the OS file cache grows it by GBs next to a wired multi-GB pool (H2.1 saw swap grow here)
-    eng = build_engine(real_spec, "cached", real_manifest, nocache=True, cache_cfg=cfg, prefetch_m=8, wait_mode="warm", **kw)
+    eng = build_engine(real_spec, "cached", real_manifest, nocache=True, cache_cfg=cfg, prefetch_m=8, wait_mode="warm", **kw, **c.get("decode", {}))
     if c.get("scripted_budget"):
         from runtime.mlx.budget import BudgetConfig, BudgetManager
 
@@ -219,6 +223,8 @@ def test_cached_matches_golden(cached_engine, meta, rid):
     assert not rt.cache.pins and not rt.pending
     if c.get("draft") == "dflash":
         assert out.spec.accepted > 0
+    if "decode" in c:
+        assert 0 < rt.stats.spec_hits < rt.stats.spec_layers
     if c.get("scripted_budget"):
         assert rt.stats.resizes > 0
         assert 1.0e9 - rt.pool.expert_nbytes <= rt.cfg.capacity_slots * rt.pool.expert_nbytes <= 4.0e9
