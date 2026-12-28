@@ -31,7 +31,7 @@ One block of 7 tokens, same Core ML model on each unit, nothing else running:
 | 16 bits, median (p95) | 12.7 ms (13.0) | 6.9 ms (8.8) | 9.3 ms (10.3) | 620 MB |
 | 8 bits, median (p95) | **6.1 ms** (6.2) | 15.4 ms (16.0) | – | 311 MB |
 
-The 8-bit model is the one to use on the Neural Engine: twice as fast, half the size, no loss in match rate. The size is that of the file; the memory the process uses was not measured.
+The 8-bit model is the one to use on the Neural Engine: twice as fast, half the size, no loss in match rate. The size is that of the file. While drafting on the Neural Engine, the process itself occupies 131 MB with either model, less than the weights alone, so macOS does not charge the weights to the process: plan for the file size on top. On the GPU the 8-bit model's process takes 243 MB.
 
 **Does the Neural Engine work next to Flint without slowing it?** That was the point of the idea: it is idle while the GPU computes and the SSD reads. Flint decoded with the look-ahead engine and a 3.3 GB cache while a second process ran one block every 70 ms. Six pairs of windows with and without drafting, in alternating order:
 
