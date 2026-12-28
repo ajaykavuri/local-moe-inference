@@ -53,7 +53,25 @@ The Neural Engine costs Flint more time than the block itself takes. Why is not 
 
 One block on the GPU takes 0.12 J when blocks run back to back and 0.04 J with 100 ms between them.
 
-**Not measured: the power of the Neural Engine and the CPU.** That needs `sudo`, so the owner of the machine has to run it: `scripts/h4_power.sh`. The decision below does not wait for it.
+**Power of the whole chip** (CPU, GPU and Neural Engine from `powermetrics`, run by the owner of the machine with `scripts/h4_power.sh`; the SSD, the memory and the display are not included). The drafter alone, 8-bit Core ML model:
+
+| one block of 7 tokens | CPU | GPU | Neural Engine | together | energy per block |
+|---|---|---|---|---|---|
+| Neural Engine, back to back (6.0 ms) | 3.00 W | 0.23 W | 1.56 W | 4.79 W | **0.029 J** |
+| GPU, back to back (15.0 ms) | 3.19 W | 7.48 W | 0 | 10.68 W | 0.160 J |
+| Neural Engine, one block per 100 ms | 0.42 W | 0.21 W | 0.05 W | 0.68 W | 0.070 J |
+| GPU, one block per 100 ms | 0.16 W | 0.62 W | 0 | 0.78 W | 0.081 J |
+
+The Neural Engine really is frugal: flat out it needs less than a fifth of the energy per block. With pauses, as in real use, the CPU's share grows and most of that advantage is gone. The idle chip draws 0.15 W, which is 0.015 J of each block in the last two rows.
+
+Flint, same three prompts, 4 rounds, no swap growth:
+
+| | ms per token | CPU | GPU | whole chip | energy per token |
+|---|---|---|---|---|---|
+| best engine, no drafting | 58.7 | 4.08 W | 3.76 W | 7.85 W | **0.461 J** |
+| + DFlash-2 on the GPU, head start | 56.2 | 4.28 W | 4.88 W | 9.15 W | 0.514 J |
+
+Drafting saves 4% of the time here and costs 11% more energy. More than half of the energy without drafting is the CPU's. The power of both together, Flint on the GPU and the drafter on the Neural Engine, was not measured.
 
 ## The gate
 
@@ -62,9 +80,9 @@ A prototype needs drafting to be worthwhile in general (S4.2: yes, against the S
 | condition | best case for the Neural Engine | |
 |---|---|---|
 | at least 15% less time | 54.4 ms, −10%: the drafter takes no time at all and does not slow Flint down | no |
-| same time, at least 25% less energy | 0.229 J per token, ±0%: the drafter's GPU energy (at most 0.12 J per pass of 2.55 tokens, so 0.048 J per token) disappears and the Neural Engine uses none | no |
+| same time, at least 25% less energy | 0.451 J per token, −2%: the drafter's whole energy disappears (taken as the 0.160 J of the 8-bit model on the GPU, per pass of 2.55 tokens: 0.063 J per token) and the Neural Engine uses none. With its measured 0.029 J per block: 0.462 J, ±0% | no |
 
-Both cases are better than what was measured. The energy row counts the GPU only. The CPU would have to use far less with drafting to change the answer, although it reads the same amount from the SSD (214 against 215 MB per token).
+Both cases are better than what was measured. The energy row covers the CPU, the GPU and the Neural Engine; it needed 0.346 J. The draft is a small part of the energy, and the rest stays where it is. That includes Flint's work on guesses that turn out wrong.
 
 **What would change this:** a drafter that is much more often right, so that a pass yields more tokens; or a system where the GPU is busy all the time, so that taking 6 ms of work off it matters. Here the GPU mostly waits.
 

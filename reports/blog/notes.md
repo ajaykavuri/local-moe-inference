@@ -20,6 +20,7 @@ Raw material, not a draft. All numbers: MacBook Pro M4 Pro, 24 GB, `flint-mixed-
 - That is about 17 tokens per second
 - For comparison: 14 fully loaded. We did not beat RAM, we made it optional
 - The rows come from different benchmark sets, so compare neighbours, not the ends to the decimal
+- With 8.3 GB for experts (half of them): 59.7 without prefetch, 47.4 reading ahead one layer, 42.8 reading ahead two (23 tokens per second). Drafting not measured at this size
 
 ## What worked
 - **Cache**
@@ -41,7 +42,7 @@ Raw material, not a draft. All numbers: MacBook Pro M4 Pro, 24 GB, `flint-mixed-
   - The usual arithmetic breaks here: checking one more token costs about 43 ms (its experts must be fetched), producing one costs about 60
   - So a guess must be right about 3 times in 4 to break even; only check guesses the small model is sure of
   - Sprint 2 engine: 95.0 → 76.9 ms (−19%). Best engine: about −5% (interval −8 to −1%, 10 repeats)
-  - On the best engine it uses about 21% more GPU energy per token (0.277 vs 0.228 J)
+  - It costs energy: 11% more per token for the whole chip (0.514 vs 0.461 J), about 21% more for the GPU alone (0.277 vs 0.228 J)
   - The stopping rule is not new: EVICT (2605.00342), DraftExpert (2607.24434)
 - **Head start**
   - When drafting begins, the next word is already known; only the ones after it are guesses
@@ -62,6 +63,8 @@ Raw material, not a draft. All numbers: MacBook Pro M4 Pro, 24 GB, `flint-mixed-
   - The small drafting model runs entirely on it: 6 ms per block, as accurate as on the GPU
   - Trap: the first version returned only zeros, because the model's numbers overflowed the chip's 16-bit format; dividing by 16 fixed it
   - Flint got 10 ms per token slower while it ran. Cause unknown; shared memory bandwidth is a suspect, not tested
+  - Flat out it drafts for a fifth of the GPU's energy (0.029 vs 0.160 J per block); with pauses in between, nearly the same (0.070 vs 0.081 J)
+  - Even so, best case is 2% less energy per token, because the draft is a small part of the total
 - **Asking the draft model which experts come next** (my idea)
   - It does know: 60% of the coming token's experts in 8 guesses, against 43% from Flint's own last state
   - Simulated, it still makes things 3.5 ms slower: the SSD is already busy, and the small model takes RAM from the cache
