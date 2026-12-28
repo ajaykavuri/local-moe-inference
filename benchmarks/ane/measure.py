@@ -85,12 +85,36 @@ def speed(a) -> None:
         for _ in range(a.warm):
             r.step(e, c)
         r.ms.clear()
-        t_end = time.time() + a.seconds
+        t_start = time.time()
+        t_end = t_start + a.seconds
         while time.time() < t_end:
             r.step(e, c)
             if a.every_ms:                                   # one block per verification pass, as in real use
                 time.sleep(max(0, a.every_ms - r.ms[-1]) / 1e3)
-        print(json.dumps({"units": u, "load_s": round(load, 1), "calls": len(r.ms), "seconds": a.seconds, "ms_p50": round(float(np.median(r.ms)), 2), "ms_p95": round(float(np.percentile(r.ms, 95)), 2)}), flush=True)
+        print(json.dumps({"units": u, "load_s": round(load, 1), "calls": len(r.ms), "seconds": a.seconds, "every_ms": a.every_ms, "from": round(t_start, 2), "to": round(time.time(), 2), "ms_p50": round(float(np.median(r.ms)), 2), "ms_p95": round(float(np.percentile(r.ms, 95)), 2)}), flush=True)
+
+
+def windows(a) -> None:
+    """Off, Neural Engine, off, GPU, ... in short windows while Flint decodes in another process, so that slow drifts cancel out."""
+    R = {}
+    e, c = np.random.default_rng(0).normal(size=(B, 2048)).astype(F), np.random.default_rng(1).normal(size=(4, 10240)).astype(F)
+    for u in a.units:
+        m = ct.models.MLModel(a.model, compute_units=UNITS[u])
+        R[u] = Ring(m, window(m))
+        for _ in range(a.warm):
+            R[u].step(e, c)
+    for k in range(a.rounds_n):
+        for u in (a.units if k % 2 == 0 else a.units[::-1]):
+            for on in (False, True):
+                t0, r = time.time(), R[u]
+                r.ms.clear()
+                while time.time() < t0 + a.seconds:
+                    if on:
+                        r.step(e, c)
+                        time.sleep(max(0, a.every_ms - r.ms[-1]) / 1e3)
+                    else:
+                        time.sleep(0.05)
+                print(json.dumps({"round": k, "units": u, "on": on, "from": t0, "to": time.time(), "blocks": len(r.ms), "ms": [round(x, 2) for x in r.ms]}), flush=True)
 
 
 def replay(a) -> None:
@@ -118,16 +142,17 @@ def replay(a) -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("cmd", choices=("plan", "speed", "replay"))
+    ap.add_argument("cmd", choices=("plan", "speed", "windows", "replay"))
     ap.add_argument("--model", required=True)
     ap.add_argument("--units", nargs="+", default=["ne"])
     ap.add_argument("--seconds", type=float, default=5)
     ap.add_argument("--warm", type=int, default=20)
     ap.add_argument("--every-ms", type=float, default=0)
     ap.add_argument("--rounds")
+    ap.add_argument("--rounds-n", type=int, default=6, help="windows: repetitions")
     ap.add_argument("--out")
     a = ap.parse_args()
-    {"plan": plan, "speed": speed, "replay": replay}[a.cmd](a)
+    {"plan": plan, "speed": speed, "windows": windows, "replay": replay}[a.cmd](a)
 
 
 if __name__ == "__main__":

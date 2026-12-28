@@ -2,7 +2,7 @@
 
     python -m benchmarks.ane.exchange dump --out runs/s4/ane/rounds.npz       # real drafting rounds: what the drafter was given and answered
     python -m benchmarks.ane.exchange score --rounds runs/s4/ane/rounds.npz --hidden runs/s4/ane/<model>.hidden.npz
-    python -m benchmarks.ane.exchange decode --seconds 60                      # keep Flint decoding, for the measurement under load
+    python -m benchmarks.ane.exchange decode --seconds 60 --out F                # keep Flint decoding, for the measurement under load (under_load.sh)
 
 Core ML runs in another environment (benchmarks/ane/measure.py), so the two sides exchange files."""
 
@@ -18,11 +18,14 @@ CONFIG = "configs/flint.yaml"
 f16 = lambda a: np.array(a.astype(mx.float32)).astype(np.float16)
 
 
-def _engine():
+DRAFTING, BEST = "dflash:k=7,pf=early", "plain:pf=look,w=1"
+
+
+def _engine(arm):
     from benchmarks.latency.spec_ab import Arms
 
-    x = Arms(CONFIG, ["early-6", "dflash:k=7,m=6"], 3.3)
-    x.set("dflash:k=7,m=6")
+    x = Arms(CONFIG, [arm], 3.3)
+    x.set(arm)
     return x
 
 
@@ -31,7 +34,7 @@ def dump(a) -> None:
     from benchmarks.latency.spec_ab import check
     from runtime.mlx.speculative import generate_speculative
 
-    x = _engine()
+    x = _engine(DRAFTING)
     d, rounds = x.drafters["dflash"], []
     real = d.propose
 
@@ -100,20 +103,20 @@ def score(a) -> None:
 
 
 def decode(a) -> None:
+    """Keeps generating; saves every token's wall-clock end (s) and duration (ms), for `measure.py windows` running next to it."""
     from benchmarks.correctness.golden import golden_dir, load_golden
 
-    x = _engine()
-    x.set("early-6")
-    z = load_golden(golden_dir(CONFIG) / "coding-001.npz")
-    ids = z["prompt_ids"].tolist()
-    x.generate("early-6", ids, 128)
+    x = _engine(a.arm)
+    ids = load_golden(golden_dir(CONFIG) / "coding-001.npz")["prompt_ids"].tolist()
+    x.generate(a.arm, ids, 128)
     print("READY", flush=True)
-    end, ms = time.time() + a.seconds, []
+    end, rows = time.time() + a.seconds, []
     while time.time() < end:
-        g = x.generate(a.arm, ids, 128)
-        ms.append(g.tpot_s * 1e3)
-        print(f"{time.time():.1f} TPOT {ms[-1]:.1f} ms", flush=True)
+        off = time.time_ns() - time.perf_counter_ns()
+        t = np.array(x.generate(a.arm, ids, 128).decode_t_ns)
+        rows.append(np.stack([(t[1:] + off) / 1e9, np.diff(t) / 1e6], 1))
     x.close()
+    np.savetxt(a.out, np.concatenate(rows), fmt="%.4f")
 
 
 def main() -> None:
@@ -130,7 +133,8 @@ def main() -> None:
     p.set_defaults(fn=score)
     p = s.add_parser("decode")
     p.add_argument("--seconds", type=float, default=60)
-    p.add_argument("--arm", default="early-6")
+    p.add_argument("--arm", default=BEST)
+    p.add_argument("--out", required=True)
     p.set_defaults(fn=decode)
     a = ap.parse_args()
     a.fn(a)
