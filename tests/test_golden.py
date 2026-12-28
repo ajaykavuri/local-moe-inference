@@ -108,6 +108,13 @@ CACHED = {
     # reads for two layers ahead, two readers, sorted queue (off by default in the engine)
     "3gb-look-ahead-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="look-ahead",
                                   prefill_order="layer", prefill_ahead_min_tokens=129),
+    # S4.4: the draft model on the fastest engine of Sprint 4 (look-ahead prefetch, three cheaper waits), drafting while the next reads run
+    "3gb-speculative-dflash-look-ahead-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="look-ahead",
+                                                     prefill_order="layer", prefill_ahead_min_tokens=129, draft="dflash", head_start=True,
+                                                     decode=dict(warm_queue=True, decode_buffer_mb=1 << 20, decode_switch_us=20)),
+    # S4.4: Flint drafts with its cached experts inside the SSD waits; without prefetch, where the waits are long
+    "3gb-speculative-stall-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch=None,
+                                         prefill_order="layer", prefill_ahead_min_tokens=129, draft="stall"),
     # Sprint 4: rolling speculation with every decode-loop option on; at this size guesses are both right and wrong within a token
     "3gb-rolling-speculation-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="activation",
                                            prefill_order="layer", prefill_ahead_min_tokens=129,
@@ -170,6 +177,10 @@ def cached_engine(request, real_spec, real_manifest):
         from runtime.mlx.speculative import CopyDrafter
 
         eng.drafter = CopyDrafter()
+    elif c.get("draft") == "stall":
+        from runtime.mlx.speculative import StallDrafter
+
+        eng.drafter = StallDrafter(eng)
     elif c.get("draft") == "dflash":
         from benchmarks.latency.spec_ab import dflash_path
         from runtime.mlx.speculative import DFlashDrafter
@@ -211,7 +222,7 @@ def test_cached_matches_golden(cached_engine, meta, rid):
         from runtime.mlx.speculative import generate_speculative
 
         limit += 2**30                                  # the draft model
-        run = partial(generate_speculative, drafter=cached_engine.drafter, k=7)
+        run = partial(generate_speculative, drafter=cached_engine.drafter, k=7, head_start=c.get("head_start", False))
     else:
         run = generate
     with MemWatch(max_footprint=limit, max_swap_growth=2**30) as w:
@@ -223,7 +234,9 @@ def test_cached_matches_golden(cached_engine, meta, rid):
     assert not rt.cache.pins and not rt.pending
     if c.get("draft") == "dflash":
         assert out.spec.accepted > 0
-    if "decode" in c:
+    if c.get("draft") == "stall":
+        assert cached_engine.drafter.pieces > 0
+    if "speculate" in c.get("decode", {}):
         assert 0 < rt.stats.spec_hits < rt.stats.spec_layers
     if c.get("scripted_budget"):
         assert rt.stats.resizes > 0

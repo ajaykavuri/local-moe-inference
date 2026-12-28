@@ -15,6 +15,8 @@ from pathlib import Path
 
 import numpy as np
 
+from benchmarks.latency.spec_ab import parse, stop_key
+
 OUT = Path("configs/spec_stopper.json")
 
 
@@ -32,17 +34,19 @@ def main() -> None:
     ap.add_argument("files", nargs="+")
     ap.add_argument("--budget-gb", type=float, default=3.3)
     a = ap.parse_args()
-    cost, draft, ps, ys, plain, uses = defaultdict(lambda: defaultdict(list)), defaultdict(list), defaultdict(list), defaultdict(list), [], set()
+    cost, draft, ps, ys, plain, uses = defaultdict(lambda: defaultdict(list)), defaultdict(list), defaultdict(list), defaultdict(list), defaultdict(list), set()
+    same = {}
     for f in a.files:
         for r in map(json.loads, Path(f).read_text().splitlines()):
             if r.get("type") == "header":
                 assert r["args"]["split"] == "val" and r["args"]["budget_gb"] == a.budget_gb, f"{f}: tune on validation, at one cache size"
                 continue
-            kind = r["arm"].partition(":")[0]
+            arm = parse(r["arm"])
+            kind = stop_key(arm, a.budget_gb)
             if "spec" not in r:
-                if kind.startswith("early"):
-                    plain.append(r["tpot_mean_ms"])
+                plain[arm["pf"], arm["w"]].append(r["tpot_mean_ms"])
                 continue
+            same[kind] = arm["pf"], arm["w"]
             uses.add(f)
             for k, n, p, d_ns, v_ns, _ in r["spec"]["log"]:
                 cost[kind][k + 1].append(v_ns / 1e6)
@@ -54,13 +58,14 @@ def main() -> None:
     out = json.loads(OUT.read_text()) if OUT.exists() else {}
     for kind, c in cost.items():
         med = {T: float(np.median(v)) for T, v in c.items() if len(v) >= 20}
-        med.setdefault(1, float(np.mean(plain)))
+        if 1 not in med:
+            med[1] = float(np.mean(plain[same[kind]]))
         top, T = max(med), sorted(med)
         p, y = np.array(ps[kind]), np.array(ys[kind], float)
         A, B = fit(p, y)
-        out.setdefault(kind, {})[str(a.budget_gb)] = {"cost_ms": [0.0] + [round(float(np.interp(t, T, [med[u] for u in T])), 2) for t in range(1, top + 1)],
+        out[kind] = {"cost_ms": [0.0] + [round(float(np.interp(t, T, [med[u] for u in T])), 2) for t in range(1, top + 1)],
                                                       "draft_ms": round(float(np.median(draft[kind])), 2), "calib": [round(A, 3), round(B, 3)], "fitted_on": sorted(uses)}
-        print(kind, out[kind][str(a.budget_gb)], "passes per length", {t: len(v) for t, v in sorted(c.items())})
+        print(kind, out[kind], "passes per length", {t: len(v) for t, v in sorted(c.items())})
         for lo, hi in ((0, 0.3), (0.3, 0.6), (0.6, 0.8), (0.8, 0.95), (0.95, 1.01)):
             m = (p >= lo) & (p < hi)
             if m.any():

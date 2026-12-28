@@ -7,13 +7,15 @@ even. Every arm gets the same memory, `--budget-gb`: a drafter's weights and the
 (the 48 MB of one-layer predictor maps are not, in any arm). Every request is compared with the reference: routes and router weights always, tokens and
 logits where golden files exist (test split).
 
-Arms: `<drafter>[:key=value,...]`, drafter plain (no drafting), dflash, copy, self. Short names: `none` = plain; `early-6` = plain:pf=early.
+Arms: `<drafter>[:key=value,...]`, drafter plain (no drafting), dflash, copy, self, stall (self, but inside the SSD waits). Short names: `none` = plain; `early-6` = plain:pf=early.
     pf    prefetch: none (default), early (next layer), look (next two layers, sorted queue)
     m     predicted experts per token and layer (6)
     r     threads reading from the SSD while decoding (early: 16, look: 2)
     w     1: the three cheaper waits (warm_queue, decode_buffer_mb, decode_switch_us)
     s     slots for predicted reads (default: 2 * m * (k + 1), at most 64)
     k     most tokens drafted per pass (7)
+    us    stall only: microseconds one piece of a draft is given (160)
+    h     1: the pending token goes ahead and its reads start before the draft (speculative.HeadStart)
     stop  1: verify only the drafted tokens that are expected to pay for themselves (configs/spec_stopper.json)
 """
 
@@ -43,11 +45,16 @@ def parse(arm: str) -> dict:
     kind, _, rest = {"none": "plain", "early-6": "plain:pf=early"}.get(arm, arm).partition(":")
     given = {k: v if k == "pf" else float(v) if "." in v else int(v) for k, v in (x.split("=") for x in rest.split(",") if x)}
     pf = given.get("pf", "none")
-    o = {"kind": kind, "pf": pf, "k": 0 if kind == "plain" else 7, "m": 0 if pf == "none" else 6, "r": 2 if pf == "look" else 16, "w": 0, "stop": 0}
-    if kind not in ("plain", "dflash", "copy", "self") or pf not in ("none", "early", "look") or set(given) - set(o) - {"s"} or (pf == "none" and "m" in given):
+    o = {"kind": kind, "pf": pf, "k": 0 if kind == "plain" else 7, "m": 0 if pf == "none" else 6, "r": 2 if pf == "look" else 16, "w": 0, "h": 0, "stop": 0}
+    if kind not in ("plain", "dflash", "copy", "self", "stall") or pf not in ("none", "early", "look") or set(given) - set(o) - {"s", "us"} or (pf == "none" and "m" in given):
         raise ValueError(f"bad arm {arm!r}")
     o |= given
     return {"s": min(64, 2 * o["m"] * (o["k"] + 1))} | o
+
+
+def stop_key(a: dict, budget_gb: float) -> str:
+    """The cost of a pass depends on the engine around the drafter, so each combination has its own rule."""
+    return f"{a['kind']}|{budget_gb} GB|pf={a['pf']},w={a['w']}"
 
 
 class Arms:
@@ -61,7 +68,7 @@ class Arms:
         from prefetch.activation import EnginePredictor, LookaheadPredictor
         from runtime.mlx.engine import build_engine
         from storage.io.aio import IOPool, PriorityIOPool
-        from runtime.mlx.speculative import CopyDrafter, DFlashDrafter, SelfDrafter
+        from runtime.mlx.speculative import CopyDrafter, DFlashDrafter, SelfDrafter, StallDrafter
         from storage.manifest.build import manifest_path_from_config
         from storage.packer.pack import PackedStore, default_out
         from traces.popularity import prefill_popularity
@@ -91,6 +98,8 @@ class Arms:
                 self.drafters["copy"] = CopyDrafter()
             elif a["kind"] == "self":
                 self.drafters["self"] = SelfDrafter(self.eng)
+            elif a["kind"] == "stall":
+                self.drafters["stall"] = StallDrafter(self.eng)
         self.stoppers = json.loads(STOPPER.read_text()) if STOPPER.exists() else {}
 
     def set(self, arm: str) -> int:
@@ -104,6 +113,8 @@ class Arms:
             rt.predictor.m = a["m"]
         rt.cache.prefetch_limit = a["s"]
         rt.warm_queue, self.eng.decode_buffer_mb, self.eng.decode_switch_us = (True, 1 << 20, 20) if a["w"] else (False, None, None)
+        if a["kind"] == "stall":
+            self.drafters["stall"].piece_s = a.get("us", 160) * 1e-6
         extra = self.drafters[a["kind"]].nbytes if a["kind"] in self.drafters else 0
         if rt.look:
             extra += self.look.nbytes - self.near.nbytes      # one layer ahead is in every arm; the second is paid for
@@ -121,9 +132,9 @@ class Arms:
             return generate(self.eng, ids, max_new, prefill_chunk=chunk)
         stop = None
         if a["stop"]:
-            s = self.stoppers[a["kind"]][str(self.budget / 1e9)]
+            s = self.stoppers[stop_key(a, self.budget / 1e9)]
             stop = Stopper(s["cost_ms"], tuple(s["calib"]), a["k"], s["draft_ms"])
-        return generate_speculative(self.eng, ids, max_new, self.drafters[a["kind"]], k=a["k"], stopper=stop, prefill_chunk=chunk)
+        return generate_speculative(self.eng, ids, max_new, self.drafters[a["kind"]], k=a["k"], stopper=stop, prefill_chunk=chunk, head_start=bool(a["h"]))
 
     def close(self):
         from runtime.mlx.engine import close_engine
@@ -210,7 +221,7 @@ def main() -> None:
                          "checked": checked, "ac_power": on_ac_power(), "peak_footprint": m.peak_footprint, "swap_delta": m.swap_delta, "INVALID_SWAP": m.invalid_swap}
                     if hasattr(g, "spec"):
                         s = g.spec
-                        r["spec"] = {"rounds": s.rounds, "drafted": s.drafted, "accepted": s.accepted, "draft_ms": s.draft_ns / 1e6, "verify_ms": s.verify_ns / 1e6, "log": s.log}
+                        r["spec"] = {"rounds": s.rounds, "drafted": s.drafted, "accepted": s.accepted, "draft_ms": s.draft_ns / 1e6, "propose_ms": s.propose_ns / 1e6, "verify_ms": s.verify_ns / 1e6, "log": s.log}
                     rows.append(r)
                     f.write(json.dumps(r) + "\n")
                     f.flush()

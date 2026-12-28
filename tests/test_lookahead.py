@@ -187,7 +187,7 @@ def test_with_speculative_decoding_and_rolling_steps(tiny_spec, tiny_manifest, t
             ref = generate(tiny_engines["resident"], p, NEW_TOKENS, prefill_chunk=CHUNK)
             d = Scripted(i)
             d.script(ref.tokens)
-            assert_same(generate_speculative(e, p, NEW_TOKENS, d, k=4, prefill_chunk=CHUNK), ref)
+            assert_same(generate_speculative(e, p, NEW_TOKENS, d, k=4, prefill_chunk=CHUNK, head_start=i % 2 == 1), ref)
             assert not e.runtime.pending and not e.runtime.cache.pins and not e.runtime.cache.inflight
         assert e.runtime.cache.prefetch["used"] > 0
         e.rolling = RollingDecode(e.runtime, gate="predicted")

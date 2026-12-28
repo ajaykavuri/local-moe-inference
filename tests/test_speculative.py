@@ -6,7 +6,7 @@ import pytest
 
 from cache.manager import CacheConfig
 from runtime.mlx.engine import build_engine, close_engine, generate
-from runtime.mlx.speculative import (CopyDrafter, Drafter, RowLinear, SelfDrafter, Stopper, _moe, exact_rows, generate_speculative, install_row_linears,
+from runtime.mlx.speculative import (CopyDrafter, Drafter, RowLinear, SelfDrafter, StallDrafter, Stopper, _moe, exact_rows, generate_speculative, install_row_linears,
                                      uninstall_row_linears)
 from tests.test_activation import lens  # noqa: F401  (fixture)
 from tests.test_correctness_synthetic import CHUNK, NEW_TOKENS, PROMPTS, assert_same
@@ -50,15 +50,15 @@ def _same_logits(a, b):
 
 @pytest.mark.synthetic
 @pytest.mark.parametrize("prefetch", [False, True])
-@pytest.mark.parametrize("k", [1, 4, 7])
-def test_bit_exact_for_every_accepted_length(tiny_spec, tiny_manifest, refs, lens, k, prefetch):  # noqa: F811
+@pytest.mark.parametrize("k, head_start", [(1, False), (4, False), (7, False), (1, True), (7, True)])
+def test_bit_exact_for_every_accepted_length(tiny_spec, tiny_manifest, refs, lens, k, prefetch, head_start):  # noqa: F811
     kw = dict(predictor=lens, prefetch_m=3, prefetch_slots=24, wait_mode="block") if prefetch else dict(wait_mode="warm")
     e, seen = _engine(tiny_spec, tiny_manifest, **kw), set()
     try:
         for i, (p, ref) in enumerate(zip(PROMPTS, refs)):
             d = Scripted(i)
             d.script(ref.tokens)
-            g = generate_speculative(e, p, NEW_TOKENS, d, k=k, prefill_chunk=CHUNK)
+            g = generate_speculative(e, p, NEW_TOKENS, d, k=k, prefill_chunk=CHUNK, head_start=head_start)
             _same_logits(g, ref)
             assert np.array_equal(g.routes["decode"][0], ref.routes["decode"][0])
             assert len(g.decode_step_s) == NEW_TOKENS - 1
@@ -148,6 +148,27 @@ def test_failed_reads_and_flat_memory(tiny_spec, tiny_manifest, refs, lens):  # 
             del d
             active.append(mx.get_active_memory())
         assert max(active[8:]) - min(active[8:]) < 2**20, active
+    finally:
+        close_engine(e)
+
+
+@pytest.mark.synthetic
+def test_drafting_inside_the_stalls(tiny_spec, tiny_manifest, refs):
+    """Drafts made from slots that may be overwritten meanwhile never reach the output, some of them are right, and nothing is left behind."""
+    from tests.test_correctness_synthetic import FaultyStore
+
+    e = _engine(tiny_spec, tiny_manifest, slots=60, wait_mode="warm")
+    e.store = e.runtime.store = e.runtime.io.store = FaultyStore(tiny_manifest, tiny_spec.path, seed=3, nocache=False, p_reread=0, max_delay_s=0.004)
+    d = StallDrafter(e, ahead=3, floor=0.0)
+    try:
+        for _ in range(2):
+            for p, ref in zip(PROMPTS, refs):
+                g = generate_speculative(e, p, NEW_TOKENS, d, k=3, prefill_chunk=CHUNK)
+                _same_logits(g, ref)
+                e.runtime.cache.check()
+                assert e.runtime.filler is None and d.gen is None and not e.runtime.cache.pins
+        assert d.pieces > 0 and d.kept > 0
+        _same_logits(generate(e, PROMPTS[0], NEW_TOKENS, prefill_chunk=CHUNK), refs[0])
     finally:
         close_engine(e)
 

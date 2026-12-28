@@ -16,6 +16,7 @@ So a verified token's hidden state, routes, logits and cache entries are those o
 
 from __future__ import annotations
 
+import copy
 import time
 from dataclasses import dataclass, field
 
@@ -70,10 +71,14 @@ def _snapshot(c) -> tuple:
 class Rollback:
     """Undo the last `r` of the T tokens a pass appended to the attention caches."""
 
-    def __init__(self, kv):
+    def __init__(self, kv, first: int | None = None):
         self.kv = kv
-        self.old = [_snapshot(c) for c in kv]
+        self.old = [_snapshot(c) for c in kv[:first]]    # `first`: only so many layers now, the others by `rest`
         self.rows: list = [None] * len(kv)          # (keys, values) of the appended tokens, per layer
+
+    def rest(self) -> "Rollback":
+        self.old += [_snapshot(c) for c in self.kv[len(self.old) :]]
+        return self
 
     def keep(self, n: int, T: int) -> None:
         for c, old, row in zip(self.kv, self.old, self.rows):
@@ -121,20 +126,68 @@ def _moe(m, x, on_route=None, layer: int = -1):
     return y + m.shared_expert(x) if m.shared_expert is not None else y
 
 
-def block_forward(lm, tokens, kv, capture=(), rb: Rollback | None = None, on_route=None):
-    """Hidden states after the final norm, [1, T, d], of T tokens appended to `kv`, and the outputs of the layers in `capture`.
-    on_route(layer, experts [1, T, k], weights) sees every routing decision."""
+def _attention(layer, x, cache, saved):
     from mlx_vlm.models.base import create_attention_mask
 
+    w = layer.self_attn.window_size
+    return x + _attend(layer.self_attn, layer.input_layernorm(x), cache, lambda c: create_attention_mask(x[:, :1], c, window_size=w), saved)
+
+
+class HeadStart:
+    """Drafting while the SSD already works on the next pass (S4.4). The pending token is known before the draft: it goes ahead alone up to the
+    router of the first expert layer, its missing experts (and the look-ahead behind them) are requested, and the draft is computed while they are
+    read. The drafted tokens then pass the same layers and join it there. Nothing is guessed, and as every token attends by itself (`_attend`)
+    the bits are those of an undivided pass."""
+
+    def __init__(self, eng, token: int, kv):
+        rt, self.layers = eng.runtime, eng.lm.model.layers
+        self.n = rt.moe[0]                                       # layers done, except the last one's expert half
+        self.rb, self.saved, self.x = Rollback(kv, self.n + 1), [], []
+        x = eng.lm.model.embed_tokens(mx.array([[int(token)]]))
+        x = self._through(x, kv)
+        layer = self.layers[self.n]
+        h = layer.post_attention_layernorm(x)
+        ids, _ = layer.mlp.route(h)
+        logits = rt.predict(self.n, h) if rt.prefetch_on and rt.from_x else None
+        mx.eval(ids, *([] if logits is None else [logits]))
+        rt.head_start(self.n, np.array(ids), logits)
+
+    def _through(self, x, kv):
+        for i in range(self.n + 1):
+            layer, saved = self.layers[i], []
+            x = _attention(layer, x, kv[i], saved)
+            self.saved.append(saved)
+            if i < self.n:
+                x = x + layer.mlp(layer.post_attention_layernorm(x))
+        self.x.append(x)
+        return x
+
+    def join(self, lm, drafts, kv):
+        """The state of all tokens before the expert half of layer n, and the Rollback of the pass (None if nothing was drafted)."""
+        if not drafts:
+            return self.x[0], None
+        first, self.saved = self.saved, []
+        self._through(lm.model.embed_tokens(mx.array([list(drafts)])), kv)
+        for i, (a, b) in enumerate(zip(first, self.saved)):
+            self.rb.rows[i] = [mx.concatenate(p, axis=2) for p in zip(a, b)]
+        return mx.concatenate(self.x, axis=1), self.rb.rest()
+
+
+def block_forward(lm, tokens, kv, capture=(), rb: Rollback | None = None, on_route=None, ahead=None):
+    """Hidden states after the final norm, [1, T, d], of T tokens appended to `kv`, and the outputs of the layers in `capture`.
+    on_route(layer, experts [1, T, k], weights) sees every routing decision. ahead: (state, n) from a HeadStart: these tokens have already been
+    through everything before the expert half of layer n."""
     model = lm.model
-    x = model.embed_tokens(mx.array([list(tokens)]))
+    x, n = (model.embed_tokens(mx.array([list(tokens)])), -1) if ahead is None else ahead
     sink = {}
     for i, layer in enumerate(model.layers):
-        w = layer.self_attn.window_size
-        saved = [] if rb is not None else None
-        x = x + _attend(layer.self_attn, layer.input_layernorm(x), kv[i], lambda c, w=w: create_attention_mask(x[:, :1], c, window_size=w), saved)
-        if rb is not None:
-            rb.rows[i] = saved
+        if i < n:
+            continue
+        if i > n:
+            saved = [] if rb is not None else None
+            x = _attention(layer, x, kv[i], saved)
+            if rb is not None:
+                rb.rows[i] = saved
         h = layer.post_attention_layernorm(x)
         x = x + (_moe(layer.mlp, h, on_route, i) if hasattr(layer.mlp, "switch_mlp") else layer.mlp(h))
         if i in capture:
@@ -155,6 +208,8 @@ class Drafter:
         return [], []
     def committed(self, tokens, hidden) -> None: ...
     """tokens: the input tokens of the last pass that were right (the pending one first); hidden: their captured layer outputs [1, n, d * layers]."""
+    def stop(self) -> None: ...
+    """The generation is over, or has failed."""
     def close(self) -> None: ...
 
 
@@ -296,6 +351,19 @@ class SelfDrafter(Drafter):
         return np.array(toks).tolist(), np.array(ps).tolist()
 
 
+def _resident_moe(rt, b, x, R, T, w):
+    """One MoE block on resident experts only: R [E] resident?, T [E] slot, w the pool's tensors. Returns the output and the experts it wanted."""
+    s = mx.sigmoid(b.gate(x).astype(mx.float32))
+    ch = s + b.expert_bias.astype(mx.float32)
+    want = mx.argpartition(ch, kth=-b.top_k, axis=-1)[..., -b.top_k :]
+    idx = mx.argpartition(mx.where(R, ch, -1e9), kth=-b.top_k, axis=-1)[..., -b.top_k :]
+    wt = mx.take_along_axis(s, idx, axis=-1) * R[idx]
+    wt = wt / (wt.sum(axis=-1, keepdims=True) + 1e-20)
+    y = rt.apply(b.switch_mlp, w, x, T[idx])
+    y = (y.astype(mx.float32) * wt[..., None]).sum(axis=-2).astype(x.dtype)
+    return (y + b.shared_expert(x) if b.shared_expert is not None else y), want
+
+
 class _ResidentOnly:
     """Temporarily route every MoE block to resident experts, on the GPU."""
 
@@ -315,16 +383,10 @@ class _ResidentOnly:
             b = eng.lm.model.layers[l].mlp
             R, T = mx.array(res[l]), mx.array(lut[l])
 
-            def call(x, b=b, R=R, T=T, mod=b.switch_mlp):
-                s = mx.sigmoid(b.gate(x).astype(mx.float32))
-                ch = s + b.expert_bias.astype(mx.float32)
-                self.wants.append(mx.argpartition(ch, kth=-b.top_k, axis=-1)[..., -b.top_k :])
-                idx = mx.argpartition(mx.where(R, ch, -1e9), kth=-b.top_k, axis=-1)[..., -b.top_k :]
-                wt = mx.take_along_axis(s, idx, axis=-1) * R[idx]
-                wt = wt / (wt.sum(axis=-1, keepdims=True) + 1e-20)
-                y = rt.apply(mod, w, x, T[idx])
-                y = (y.astype(mx.float32) * wt[..., None]).sum(axis=-2).astype(x.dtype)
-                return y + b.shared_expert(x) if b.shared_expert is not None else y
+            def call(x, b=b, R=R, T=T):
+                y, want = _resident_moe(rt, b, x, R, T, w)
+                self.wants.append(want)
+                return y
 
             self.saved.append((eng.lm.model.layers[l], b))
             eng.lm.model.layers[l].mlp = call
@@ -337,13 +399,114 @@ class _ResidentOnly:
             layer.mlp = b
 
 
+class StallDrafter(Drafter):
+    """Drafting INSIDE the SSD waits (Sprint 4 item 2). While a layer of the verified pass waits for its experts, the GPU computes the next piece
+    of a draft made from the experts in RAM, instead of the throwaway kernels that keep it warm. So drafting has no phase of its own.
+
+    The draft is one chain that runs ahead of the verified text on its own copy of the attention caches. After each pass it is compared with the
+    truth: if everything it has said since its start was right, whatever it holds beyond that is the next block to verify; otherwise (or when the
+    truth has overtaken it) the chain starts again from the verified state, and the next pass checks the pending token alone.
+
+    A piece is half a layer, ~0.15 ms, because the verified pass has to wait for a piece that has started. Drafts read pool slots WITHOUT pinning
+    them: a slot may be overwritten under a running draft kernel. That can spoil a draft, never the output, which comes from the verified pass."""
+
+    name = "stall"
+
+    def __init__(self, eng, ahead: int = 4, floor: float = 0.4, piece_s: float = 1.6e-4):
+        self.eng, self.ahead, self.floor, self.piece_s = eng, ahead, floor, piece_s
+        self.pieces = self.kept = self.restarts = 0
+
+    def start(self, prompt_ids, hidden):
+        self.gen, self.eng.runtime.filler = None, self.fill
+
+    def stop(self):
+        self.eng.runtime.filler = self.gen = self.kv = None
+
+    def committed(self, tokens, hidden):
+        self.true += [int(t) for t in tokens[1:]]                # the first one was `last` of propose()
+
+    def propose(self, last, k):
+        if self.gen is not None:
+            self.true.append(int(last))
+            self._read(len(self.lazy))
+            n = len(self.true)
+            if len(self.said) >= n and [t for t, _ in self.said[:n]] == self.true:
+                self.kept += 1
+                new = self.said[n : n + k]
+                return [t for t, _ in new], [p for _, p in new]
+        self.restarts += 1
+        self.true, self.said, self.lazy = [], [], []
+        self.kv = []
+        for c in self.target_kv:
+            o = copy.copy(c)
+            o.keys, o.values = c.keys[:], c.values[:]            # own array objects: writes do not reach the verified caches
+            self.kv.append(o)
+        self.gen = self._chain(int(last))
+        return [], []
+
+    def _read(self, n: int) -> None:
+        """Bring the first n tokens of the chain to the host."""
+        new = self.lazy[len(self.said) : n]
+        if new:
+            mx.eval(new)
+            self.said += [(t.item(), p.item()) for t, p in new]
+
+    def _enough(self) -> bool:
+        """Far enough ahead, or no longer likely to be right."""
+        new = self.said[len(self.true) :]
+        return len(self.lazy) - len(self.true) >= self.ahead + 1 or float(np.prod([p for _, p in new])) < self.floor
+
+    def fill(self):
+        return next(self.gen) if self.gen is not None else None
+
+    def _chain(self, last: int):
+        from mlx_vlm.models.base import create_attention_mask
+
+        lm, t, mid = self.eng.lm, mx.array([last]), self.eng.spec.num_layers // 2
+        while True:
+            while self._enough():
+                yield None
+            x = lm.model.embed_tokens(t[None])
+            for i, (layer, c) in enumerate(zip(lm.model.layers, self.kv)):
+                if i == mid:                                     # the previous token is long finished: reading it does not wait
+                    self._read(len(self.lazy))
+                    while self._enough():
+                        yield None
+                h = layer.input_layernorm(x)
+                x = x + layer.self_attn(h, create_attention_mask(h, c, window_size=layer.self_attn.window_size), c)
+                yield self._go(x)
+                h = layer.post_attention_layernorm(x)
+                x = x + (self._moe(i, layer.mlp, h) if hasattr(layer.mlp, "switch_mlp") else layer.mlp(h))
+                yield self._go(x)
+            p = mx.softmax(lm.lm_head(lm.model.norm(x).astype(mx.float32))[0, -1])
+            t = mx.argmax(p, keepdims=True)
+            self.lazy.append((t, p[t]))
+            yield self._go(*self.lazy[-1])
+
+    def _go(self, *arrays) -> float:
+        self.pieces += 1
+        mx.async_eval(*arrays)
+        return self.piece_s
+
+    def _moe(self, layer: int, b, x):
+        rt, E = self.eng.runtime, self.eng.spec.num_experts
+        where, inflight, base = rt.cache.where, rt.cache.inflight, layer * E
+        res, lut = np.zeros(E, bool), np.zeros(E, np.uint32)
+        for e in range(E):
+            hit = where.get(base + e)
+            if hit is not None and base + e not in inflight:
+                res[e], lut[e] = True, hit[1]
+        return _resident_moe(rt, b, x, mx.array(res), mx.array(lut), {r: rt.pool.tensor(r) for r in rt.pool.roles})[0]
+
+
 # ---------------------------------------------------------------------------------- the loop
 @dataclass
 class SpecStats:
     rounds: int = 0
     drafted: int = 0
     accepted: int = 0
-    draft_ns: int = 0
+    draft_ns: int = 0              # before the verifying pass over all tokens; with head_start this includes the pending token's first layers
+    propose_ns: int = 0            # ... in the drafter alone
     verify_ns: int = 0
     log: list = field(default_factory=list)       # per round: (drafted, accepted, own probabilities, draft ns, verify ns, unique experts read)
 
@@ -370,8 +533,9 @@ class Stopper:
 
 
 def generate_speculative(eng, prompt_ids, max_new_tokens: int, drafter: Drafter, *, stopper: Stopper | None = None, k: int = 7,
-                         prefill_chunk: int = 512, topk: int = 8, record_routes: bool = True, stop_on_eos: bool = False):
-    """Greedy generation; tokens, logits, routes and router weights equal those of `engine.generate` (same GenResult). Its `spec` attribute
+                         prefill_chunk: int = 512, topk: int = 8, record_routes: bool = True, stop_on_eos: bool = False, head_start: bool = False):
+    """head_start: draft while the pending token's first reads are under way (HeadStart).
+    Greedy generation; tokens, logits, routes and router weights equal those of `engine.generate` (same GenResult). Its `spec` attribute
     holds the SpecStats. decode_step_s has one entry per GENERATED token: a pass's time is shared equally by the tokens it produced."""
     from runtime.mlx.engine import GenResult, _decode_settings, _logits_last
     from runtime.mlx.kv import kv_nbytes, resolve
@@ -413,16 +577,25 @@ def generate_speculative(eng, prompt_ids, max_new_tokens: int, drafter: Drafter,
         while len(toks) < max_new_tokens and not (stop_on_eos and toks[-1] in eos):
             t1 = time.perf_counter_ns()
             room = min(k, max_new_tokens - len(toks) - 1)
+            ahead = None
+            if head_start and room > 0:
+                with exact_rows(), _decode_settings(eng):
+                    ahead = HeadStart(eng, toks[-1], kv)
+            tp = time.perf_counter_ns()
             d, p = drafter.propose(toks[-1], room) if room > 0 else ([], [])
+            st.propose_ns += time.perf_counter_ns() - tp
             d, p = d[:room], p[:room]
             own = len(d)
             n_try = stopper.pick(p) if stopper is not None else own
             d = d[:n_try]
             t2 = time.perf_counter_ns()
             r0, T = rt.stats.demand_reads + rt.cache.prefetch["used"], 1 + len(d)
-            rb = Rollback(kv) if T > 1 else None
+            rb = Rollback(kv) if T > 1 and ahead is None else None
             with exact_rows(), _decode_settings(eng):
-                h, cap = block_forward(lm, [toks[-1], *d], kv, drafter.capture, rb, rec._on_route if rec else None)
+                if ahead is not None:
+                    x, rb = ahead.join(lm, d, kv)
+                    ahead = (x, ahead.n)
+                h, cap = block_forward(lm, [toks[-1], *d], kv, drafter.capture, rb, rec._on_route if rec else None, ahead)
                 nxt, ids, vals = emit(lm.lm_head(h.astype(mx.float32))[0])
             n = 0
             while n < len(d) and d[n] == int(nxt[n]):
@@ -460,6 +633,7 @@ def generate_speculative(eng, prompt_ids, max_new_tokens: int, drafter: Drafter,
         mx.synchronize()
         eng.prefiller.reset()
         eng.prefiller.capture, eng.prefiller.captured = (), None
+        drafter.stop()
         drafter.target_kv = None
         rt.on_request_end()
         uninstall_row_linears(mods)

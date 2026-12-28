@@ -190,6 +190,7 @@ class CacheRuntime:
             raise ValueError(f"wait_mode must be one of {WAIT_MODES}")
         self.wait_mode = wait_mode
         self.warm_queue = warm_queue
+        self.filler = None                       # callable: useful GPU work for the stalls, instead of throwaway kernels; see `wait`
         self.guess: dict[int, list[int]] = {}    # MoE position -> the top_k experts last predicted for it (branch.py's gate)
         self._resolve_wait_mode()
         self._warm = mx.ones((256, 256), dtype=mx.float32)
@@ -215,8 +216,16 @@ class CacheRuntime:
         Only timing changes: no model value depends on the mode. Polling from the CPU instead (no kernels) was
         tried and rejected: it made a 1,123-token prefill take 57-108 s, probably by starving the read threads.
         warm_queue: queue the kernels without waiting for them and sleep on the reads instead. Waiting for a kernel takes a full
-        CPU-GPU round trip (~170 us), so on average the reads had been done for ~80 us before the engine noticed."""
+        CPU-GPU round trip (~170 us), so on average the reads had been done for ~80 us before the engine noticed.
+        filler: queues a small piece of other work and returns how many seconds it keeps the GPU busy, or None if it has none
+        (speculative.StallDrafter)."""
         if self.active_wait == "warm" and self.phase.get("phase") == "decode":
+            while self.filler is not None:
+                busy = self.filler()
+                if busy is None:
+                    break
+                if not wait_futures(futs, timeout=busy).not_done:
+                    return
             if self.warm_queue:
                 while True:
                     mx.async_eval(self._warm @ self._warm)
@@ -431,6 +440,23 @@ class CacheRuntime:
         """Lazy scores for the layers after `layer`, from its router input. For activation predictors only."""
         pos = self.pos[layer]
         return self.predictor.logits(pos if self.look else self._next(pos), x)
+
+    def head_start(self, layer: int, ids: np.ndarray, logits) -> None:
+        """Begin reading what a call of `layer` will need, before the call itself: `ids` are routed for certain, more tokens may join them.
+        The reads go through the prefetch slots (without any, or when they are full, the call reads as usual), in front of every guess; the
+        look-ahead for the layers behind it starts too."""
+        self._reap()
+        for e in np.unique(ids).tolist():
+            slot = self.cache.prefetch_reserve(layer, e)
+            if slot is None:
+                continue                              # resident or on its way, or no slot free
+            fut = self.io.submit(layer, e, slot, "prefetch", self.io.DEMAND) if self.look else self.io.submit(layer, e, slot, "prefetch")
+            if fut is None:
+                self.cache.prefetch_done(layer, e, ok=False)
+                continue
+            self.pending[layer * self.E + e] = fut
+        if logits is not None and self.look:
+            self._look_ahead(self.pos[layer], np.array(logits))
 
     # ------------------------------------------------------------------ the MoE call
     def run(self, mod: "CachedSwitchGLU", x, indices, args, kwargs):

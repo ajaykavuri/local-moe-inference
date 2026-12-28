@@ -1,0 +1,103 @@
+{
+ "dflash|3.3 GB|pf=look,w=1": {
+  "cost_ms": [
+   0.0,
+   64.24,
+   106.24,
+   149.69,
+   193.14,
+   232.27,
+   271.39,
+   310.51,
+   349.63
+  ],
+  "draft_ms": 5.49,
+  "calib": [
+   0.98,
+   1.5
+  ],
+  "fitted_on": [
+   "runs/s4/val_calib.jsonl"
+  ]
+ },
+ "copy|3.3 GB|pf=look,w=1": {
+  "cost_ms": [
+   0.0,
+   56.81,
+   97.12,
+   137.43,
+   177.75,
+   218.06,
+   258.37,
+   298.68,
+   338.99
+  ],
+  "draft_ms": 0.0,
+  "calib": [
+   0.74,
+   0.45
+  ],
+  "fitted_on": [
+   "runs/s4/val_calib.jsonl"
+  ]
+ },
+ "self|3.3 GB|pf=look,w=1": {
+  "cost_ms": [
+   0.0,
+   59.07,
+   99.35,
+   139.62,
+   179.9
+  ],
+  "draft_ms": 44.69,
+  "calib": [
+   0.94,
+   1.0
+  ],
+  "fitted_on": [
+   "runs/s4/val_calib.jsonl"
+  ]
+ },
+ "dflash|3.3 GB|pf=none,w=0": {
+  "cost_ms": [
+   0.0,
+   103.42,
+   161.07,
+   208.7,
+   256.32,
+   297.36,
+   338.39,
+   379.42,
+   420.45
+  ],
+  "draft_ms": 5.51,
+  "calib": [
+   0.98,
+   1.5
+  ],
+  "fitted_on": [
+   "runs/s4/val_calib_s2.jsonl"
+  ]
+ },
+ "copy|3.3 GB|pf=none,w=0": {
+  "cost_ms": [
+   0.0,
+   94.92,
+   142.1,
+   189.27,
+   236.44,
+   283.61,
+   330.78,
+   377.96,
+   425.13
+  ],
+  "draft_ms": 0.0,
+  "calib": [
+   0.74,
+   0.45
+  ],
+  "fitted_on": [
+   "runs/s4/val_calib_s2.jsonl"
+  ]
+ }
+}
