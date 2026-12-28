@@ -1,17 +1,20 @@
 """Speculative decoding against plain decoding, end to end (S4.2, S4.4). HEAVY: full checkpoint, GPU kept warm in every arm.
 
-    python -m benchmarks.latency.spec_ab --split val --arms none early-6 dflash:k=7,m=6 copy:k=7,m=6 self:k=3,m=6 --out runs/s4/val.jsonl
+    python -m benchmarks.latency.spec_ab --split val --arms none early-6 plain:pf=look,w=1 dflash:k=3,pf=look,w=1 --out runs/s4/val.jsonl
 
 Same design as activation_ab: one engine, each arm makes a whole pass over the prompts, the order of the arms reverses every round, rounds are
 even. Every arm gets the same memory, `--budget-gb`: a drafter's weights and the slots for predicted reads are taken OUT of its expert cache
-(the 48 MB of predictor maps are not, in any arm). Every request is compared with the reference: routes and router weights always, tokens and
+(the 48 MB of one-layer predictor maps are not, in any arm). Every request is compared with the reference: routes and router weights always, tokens and
 logits where golden files exist (test split).
 
-Arms: `none` | `early-M` (plain decoding, M predicted experts per layer) | `<drafter>[:key=value,...]` with drafter dflash, copy, self and
-    k     most tokens drafted per pass
-    m     predicted experts per token and layer (0: no prefetch)
-    stop  1: verify only the drafted tokens that are expected to pay for themselves (configs/spec_stopper.json)
+Arms: `<drafter>[:key=value,...]`, drafter plain (no drafting), dflash, copy, self. Short names: `none` = plain; `early-6` = plain:pf=early.
+    pf    prefetch: none (default), early (next layer), look (next two layers, sorted queue)
+    m     predicted experts per token and layer (6)
+    r     threads reading from the SSD while decoding (early: 16, look: 2)
+    w     1: the three cheaper waits (warm_queue, decode_buffer_mb, decode_switch_us)
     s     slots for predicted reads (default: 2 * m * (k + 1), at most 64)
+    k     most tokens drafted per pass (7)
+    stop  1: verify only the drafted tokens that are expected to pay for themselves (configs/spec_stopper.json)
 """
 
 from __future__ import annotations
@@ -25,6 +28,7 @@ import numpy as np
 from common.memwatch import MemWatch
 from common.sysinfo import REPO_ROOT, on_ac_power, run_manifest
 
+LOOK_CUTS = {3.3: (0.4, 0.6), 8.3: (0.3, 0.4)}          # chosen on validation (reports/data/lookahead)
 STOPPER = REPO_ROOT / "configs/spec_stopper.json"
 DFLASH = ("incoai/Flint-DFlash2", "39b0a7f7a12a14461b9eac8d90a9fcec24168889")
 
@@ -36,14 +40,14 @@ def dflash_path() -> str:
 
 
 def parse(arm: str) -> dict:
-    if arm == "none":
-        return {"kind": "plain", "m": 0, "s": 0}
-    if arm.startswith("early-"):
-        m = int(arm.split("-")[1])
-        return {"kind": "plain", "m": m, "s": 2 * m}
-    kind, _, rest = arm.partition(":")
-    o = {"k": 7, "m": 0, "stop": 0} | {k: float(v) if "." in v else int(v) for k, v in (x.split("=") for x in rest.split(",") if x)}
-    return {"kind": kind, "s": min(64, 2 * o["m"] * (o["k"] + 1))} | o
+    kind, _, rest = {"none": "plain", "early-6": "plain:pf=early"}.get(arm, arm).partition(":")
+    given = {k: v if k == "pf" else float(v) if "." in v else int(v) for k, v in (x.split("=") for x in rest.split(",") if x)}
+    pf = given.get("pf", "none")
+    o = {"kind": kind, "pf": pf, "k": 0 if kind == "plain" else 7, "m": 0 if pf == "none" else 6, "r": 2 if pf == "look" else 16, "w": 0, "stop": 0}
+    if kind not in ("plain", "dflash", "copy", "self") or pf not in ("none", "early", "look") or set(given) - set(o) - {"s"} or (pf == "none" and "m" in given):
+        raise ValueError(f"bad arm {arm!r}")
+    o |= given
+    return {"s": min(64, 2 * o["m"] * (o["k"] + 1))} | o
 
 
 class Arms:
@@ -53,8 +57,10 @@ class Arms:
         from adapters.flint.spec import load_model_config, spec_from_config
         from benchmarks.run import ACTIVATION_MAPS, tuned_policy_kw
         from cache.manager import CacheConfig
-        from prefetch.activation import EnginePredictor
+        from benchmarks.latency.lookahead_ab import LOOKAHEAD_MAPS
+        from prefetch.activation import EnginePredictor, LookaheadPredictor
         from runtime.mlx.engine import build_engine
+        from storage.io.aio import IOPool, PriorityIOPool
         from runtime.mlx.speculative import CopyDrafter, DFlashDrafter, SelfDrafter
         from storage.manifest.build import manifest_path_from_config
         from storage.packer.pack import PackedStore, default_out
@@ -69,7 +75,14 @@ class Arms:
                                 predictor=EnginePredictor.load(ACTIVATION_MAPS), prefetch_m=6,
                                 cache_cfg=CacheConfig(int(self.budget // self.nb), 256, policy="tinylfu", phase_mode="separate", prefetch_slots=max(smax, 6),
                                                       policy_kw=tuned_policy_kw("tinylfu", budget_gb)))
-        self.pf_total = self.eng.runtime.cfg.prefetch_slots
+        rt = self.eng.runtime
+        self.near, self.look, self.ios = rt.predictor, None, {("fifo", 16): rt.io}
+        if any(a["pf"] == "look" for a in self.arms.values()):
+            self.look = LookaheadPredictor.load(LOOKAHEAD_MAPS, cuts=LOOK_CUTS[budget_gb], m=6, top_k=self.spec.top_k)
+        for a in self.arms.values():
+            key = ("sorted" if a["pf"] == "look" else "fifo", a["r"])
+            if key not in self.ios:
+                self.ios[key] = (PriorityIOPool if a["pf"] == "look" else IOPool)(rt.store, rt.pool.host, workers=a["r"])
         self.drafters = {}
         for a in self.arms.values():
             if a["kind"] == "dflash" and "dflash" not in self.drafters:
@@ -83,8 +96,17 @@ class Arms:
     def set(self, arm: str) -> int:
         """Prepare a pass of `arm`; returns its cache size in slots."""
         a, rt = self.arms[arm], self.eng.runtime
-        rt.M, rt.early, rt.min_score = a["m"], True, a.get("cut", -float("inf"))
+        rt._drain()
+        rt.cache.release()
+        rt.M, rt.early, rt.min_score, rt.look = a["m"], True, -float("inf"), a["pf"] == "look"
+        rt.predictor, rt.io = self.look if rt.look else self.near, self.ios["sorted" if rt.look else "fifo", a["r"]]
+        if rt.look:
+            rt.predictor.m = a["m"]
+        rt.cache.prefetch_limit = a["s"]
+        rt.warm_queue, self.eng.decode_buffer_mb, self.eng.decode_switch_us = (True, 1 << 20, 20) if a["w"] else (False, None, None)
         extra = self.drafters[a["kind"]].nbytes if a["kind"] in self.drafters else 0
+        if rt.look:
+            extra += self.look.nbytes - self.near.nbytes      # one layer ahead is in every arm; the second is paid for
         slots = int((self.budget - extra) // self.nb) - a["s"]
         if slots != rt.cfg.capacity_slots:
             rt.resize(slots)
@@ -106,6 +128,11 @@ class Arms:
     def close(self):
         from runtime.mlx.engine import close_engine
 
+        rt = self.eng.runtime
+        rt._drain()
+        rt.io, rt.look = self.ios.pop(("fifo", 16)), False
+        for io in self.ios.values():
+            io.close()
         for d in self.drafters.values():
             d.close()
         self.drafters.clear()
