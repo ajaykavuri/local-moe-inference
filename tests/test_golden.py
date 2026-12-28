@@ -105,6 +105,9 @@ CACHED = {
                                                    prefill_order="layer", prefill_ahead_min_tokens=129, draft="copy"),
     "3gb-speculative-dflash-activation-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="activation",
                                                      prefill_order="layer", prefill_ahead_min_tokens=129, draft="dflash"),
+    # reads for two layers ahead, two readers, sorted queue (off by default in the engine)
+    "3gb-look-ahead-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="look-ahead",
+                                  prefill_order="layer", prefill_ahead_min_tokens=129),
     # S3.5: the adaptive budget, driven by a scripted memory reading so that the cache grows and shrinks every few tokens whatever
     # the machine's real state is (resizes happen between decode steps and before prompts)
     "adaptive-scripted-resizes-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch=None,
@@ -134,6 +137,14 @@ def cached_engine(request, real_spec, real_manifest):
         if not ACTIVATION_MAPS.exists():
             pytest.skip("predictor not trained (python -m traces.router_inputs, then python -m prefetch.activation_eval)")
         kw["predictor"] = EnginePredictor.load(ACTIVATION_MAPS)
+    elif c["prefetch"] == "look-ahead":
+        from benchmarks.latency.lookahead_ab import LOOKAHEAD_MAPS
+        from prefetch.activation import LookaheadPredictor
+
+        if not LOOKAHEAD_MAPS.exists():
+            pytest.skip("maps not trained (python -m traces.router_inputs, then python -m prefetch.lookahead_eval)")
+        kw["lookahead"] = LookaheadPredictor.load(LOOKAHEAD_MAPS, cuts=(0.4, 0.6), m=6, top_k=real_spec.top_k)
+        kw["lookahead_readers"] = 2
     elif c["prefetch"]:
         kw["predictor"], _ = trained_predictor(CONFIG, c["prefetch"], real_spec)
     kw["prefill_order"] = c.get("prefill_order", "chunk")     # the Sprint 2 configurations keep covering the chunk order

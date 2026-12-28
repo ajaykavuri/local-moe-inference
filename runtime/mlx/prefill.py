@@ -177,7 +177,7 @@ class LayerMajorPrefill:
         max_queued: chunks handed to the GPU ahead of the one it is working on. Each queued chunk holds its working
         memory (attention over a long context, expert outputs); without a limit that piles up on long prompts."""
         self.rt = rt
-        self.stage = StageBuffers(rt.store, rt.pool.host, workers=rt.io.workers)
+        self.stage = StageBuffers(rt.store, rt.pool.host, workers=rt.io_workers)
         L, E = len(rt.moe), rt.E
         hot = np.zeros((L, E)) if hot is None else np.asarray(hot)
         if hot.shape != (L, E):

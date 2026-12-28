@@ -16,6 +16,8 @@ can never scribble over another expert.
 
 from __future__ import annotations
 
+import heapq
+import itertools
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -117,3 +119,92 @@ class IOPool:
 
     def __exit__(self, *exc):
         self.close()
+
+
+class PriorityIOPool(IOPool):
+    """Few readers and a sorted queue: demand reads first, then prefetches by their `prio` (smaller = sooner).
+
+    The SSD serves reads in the order it gets them and is at its full rate with about three outstanding (benchmarks.latency.queue_depth), so
+    handing it more only takes away the chance to put a demand read in front. Same contract as IOPool otherwise."""
+
+    DEMAND = (0,)
+
+    def __init__(self, store, dest: dict, *, workers: int = 3, queue_limit: int = 256):
+        super().__init__(store, dest, workers=1, queue_limit=queue_limit)
+        self._ex.shutdown(wait=True)            # replaced by the threads below
+        self.workers = workers
+        self._heap: list = []                   # (prio, sequence number, future, read arguments)
+        self._prio: dict = {}                   # queued future -> its current priority; older heap entries of it are skipped
+        self._seq = itertools.count()
+        self._cv = threading.Condition()
+        self._threads = [threading.Thread(target=self._work, name=f"expert-prio-io-{i}", daemon=True) for i in range(workers)]
+        for t in self._threads:
+            t.start()
+
+    def _work(self) -> None:
+        while True:
+            with self._cv:
+                while not self._heap:
+                    if self._closed:
+                        return
+                    self._cv.wait()
+                prio, _, fut, args = heapq.heappop(self._heap)
+                if self._prio.get(fut) != prio:
+                    continue
+                del self._prio[fut]
+            if not fut.set_running_or_notify_cancel():
+                continue
+            try:
+                r = self._run(*args)
+            except BaseException as ex:
+                fut.set_exception(ex)
+            else:
+                fut.set_result(r)
+            del fut, args
+
+    def submit(self, layer: int, expert: int, slot: int, kind: str = "demand", prio: tuple = (1,)) -> Future | None:
+        if self._closed:
+            raise RuntimeError("IOPool is closed")
+        if kind == "demand":
+            self._sem.acquire()
+            prio = self.DEMAND
+        elif not self._sem.acquire(blocking=False):
+            self.dropped_full += 1
+            return None
+        fut = Future()
+        fut.add_done_callback(lambda _f: self._sem.release())
+        with self._cv:
+            self._prio[fut] = prio
+            heapq.heappush(self._heap, (prio, next(self._seq), fut, (layer, expert, slot, kind, time.perf_counter_ns())))
+            self._cv.notify()
+        self.submitted[kind] += 1
+        return fut
+
+    def reprioritize(self, fut: Future, prio: tuple) -> None:
+        """Move a queued read; no effect once it started."""
+        with self._cv:
+            old = self._prio.get(fut)
+            if old is None or old == prio:
+                return
+            args = next(e[3] for e in self._heap if e[2] is fut)
+            self._prio[fut] = prio
+            heapq.heappush(self._heap, (prio, next(self._seq), fut, args))
+            self._cv.notify()
+
+    def cancel(self, fut: Future) -> bool:
+        with self._cv:
+            self._prio.pop(fut, None)
+            return super().cancel(fut)
+
+    def close(self) -> None:
+        if not self._closed:
+            with self._cv:
+                self._closed = True
+                queued = list(self._prio)
+                self._prio.clear()
+                self._heap.clear()
+                self._cv.notify_all()
+            for f in queued:
+                f.cancel()
+            for t in self._threads:
+                t.join()

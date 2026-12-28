@@ -123,6 +123,7 @@ class SlotCache:
         self.pins: dict[int, int] = {}
         self._pinned_calls: list[list[int]] = []
         self.stats = {p: PhaseStats() for p in PHASES}
+        self.prefetch_limit = cfg.prefetch_slots         # slots in use at most; benchmarks lower it to compare settings in one pool
         self.prefetch = {"issued": 0, "used": 0, "wasted": 0, "skipped_resident": 0, "dropped_no_slot": 0}
         self.events = events
         if cfg.allocation == "global":
@@ -305,10 +306,10 @@ class SlotCache:
         if k in self.where:
             self.prefetch["skipped_resident"] += 1
             return None
-        if self.cfg.prefetch_slots == 0:
+        if self.prefetch_limit == 0:
             self.prefetch["dropped_no_slot"] += 1
             return None
-        while len(self.pf) >= self.cfg.prefetch_slots:
+        while len(self.pf) >= self.prefetch_limit:
             victim = next((r for r in self.pf if r not in self.pins and r not in self.inflight), None)
             if victim is None:
                 self.prefetch["dropped_no_slot"] += 1

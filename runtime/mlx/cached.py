@@ -145,11 +145,15 @@ class CacheRuntime:
 
     def __init__(self, spec, store, cfg: CacheConfig, phase_ref: dict, *, predictor=None, prefetch_m: int = 8,
                  io_workers: int = 16, record_events: bool = False, overlap: bool = True,
-                 min_score: float = 0.0, wait_mode: str = "auto", prefetch_early: bool | None = None):
+                 min_score: float = 0.0, wait_mode: str = "auto", prefetch_early: bool | None = None, lookahead=None, lookahead_readers: int = 2):
         """prefetch_early: predict and submit the next layer's reads right behind this layer's demand reads, instead of after they
-        finished. Default: on for the activation predictor, off for the n-gram tables (as measured in Sprint 2)."""
-        from storage.io.aio import IOPool
+        finished. Default: on for the activation predictor, off for the n-gram tables (as measured in Sprint 2).
+        lookahead: a prefetch.activation.LookaheadPredictor instead of `predictor`: read for several layers ahead, nearest first, behind the
+        demand reads (off by default; numbers in reports/data/lookahead/)."""
+        from storage.io.aio import IOPool, PriorityIOPool
 
+        if lookahead is not None and predictor is not None:
+            raise ValueError("give either a predictor or a lookahead predictor")
         if prefetch_m > 0 and predictor is not None and cfg.prefetch_slots < prefetch_m:
             raise ValueError("prefetch_slots must be >= prefetch_m")
         self.spec = spec
@@ -162,11 +166,13 @@ class CacheRuntime:
         self.events: list | None = [] if record_events else None
         self.cache = SlotCache(cfg, self.moe, self.E, events=self.events)
         self.pool = SlotPool(store, cfg.total_slots)
-        self.io = IOPool(store, self.pool.host, workers=io_workers)
-        self.predictor = predictor
-        self.M = prefetch_m if predictor is not None else 0
+        self.look = lookahead is not None
+        self.io_workers = io_workers
+        self.io = PriorityIOPool(store, self.pool.host, workers=lookahead_readers) if self.look else IOPool(store, self.pool.host, workers=io_workers)
+        self.predictor = predictor = lookahead if self.look else predictor
+        self.M = lookahead.m if self.look else prefetch_m if predictor is not None else 0
         self.from_x = getattr(predictor, "from_activations", False)      # predicts from the router input, not from past routes
-        self.early = self.from_x if prefetch_early is None else prefetch_early
+        self.early = self.look or (self.from_x if prefetch_early is None else prefetch_early)
         self.stats = CacheStats()
         self.unread: list[int] = []              # experts whose demand read failed: dropped from the cache when the request ends
         self.pending: dict[int, object] = {}     # key -> Future of an in-flight prefetch
@@ -228,6 +234,8 @@ class CacheRuntime:
         self.unread.clear()
 
     def _drain(self):
+        if self.look:
+            self._cancel_queued(list(self.pending))
         for k, fut in list(self.pending.items()):
             try:
                 fut.result()
@@ -328,6 +336,36 @@ class CacheRuntime:
                 self.cache.prefetch_cancel(l, e)
                 self._finish_prefetch(k, fut, False)
 
+    def _cancel_queued(self, keys) -> None:
+        """Take back the prefetches among `keys` that no reader has started; the others finish normally."""
+        for k in keys:
+            fut = self.pending[k]
+            if self.io.cancel(fut):
+                self.cache.prefetch_cancel(*divmod(k, self.E))
+                self._finish_prefetch(k, fut, False)
+
+    def _look_ahead(self, pos: int, logits: np.ndarray) -> None:
+        """Predict the next layers from layer `pos`. A layer's new prediction replaces the one made from further away: its queued reads
+        are cancelled or moved, and nearer layers go first."""
+        for h, (t, cand) in enumerate(self.predictor.candidates(pos, logits), 1):
+            layer = self.moe[t]
+            base = layer * self.E
+            sure = {base + e for e, _ in cand}
+            self._cancel_queued([k for k in self.pending if k // self.E == layer and k not in sure])
+            for e, p in cand:
+                fut = self.pending.get(base + e)
+                if fut is not None:
+                    self.io.reprioritize(fut, (h, -p))
+                    continue
+                slot = self.cache.prefetch_reserve(layer, e)
+                if slot is None:
+                    continue
+                fut = self.io.submit(layer, e, slot, "prefetch", (h, -p))
+                if fut is None:
+                    self.cache.prefetch_done(layer, e, ok=False)
+                    continue
+                self.pending[base + e] = fut
+
     def _next(self, pos: int) -> int:
         return pos + 1 if pos + 1 < len(self.moe) else 0        # after the last layer: layer 0 of the next token
 
@@ -365,7 +403,7 @@ class CacheRuntime:
         phase = self.phase.get("phase", "decode")
         t0 = time.perf_counter_ns()
         ahead = self.prefetch_on and phase == "decode"
-        logits = self.predictor.logits(self._next(self.pos[layer]), x) if ahead and self.from_x else None
+        logits = self.predictor.logits(self.pos[layer] if self.look else self._next(self.pos[layer]), x) if ahead and self.from_x else None
         if logits is not None:
             mx.eval(indices, logits)                  # one evaluation: the prediction does not add a sync
         ids = np.array(indices)                       # sync: GPU finished everything up to this router
@@ -388,7 +426,13 @@ class CacheRuntime:
         early_futs = []
         if ahead and self.early:
             early_futs = [self.io.submit(layer, e, s, "demand") for e, s in plan.reads]
-            self._predict_next(self.pos[layer], ids.reshape(-1).astype(np.int64), logits)
+            if self.look:
+                for e in plan.waits:                  # still queued: needed now
+                    if layer * self.E + e in self.pending:
+                        self.io.reprioritize(self.pending[layer * self.E + e], self.io.DEMAND)
+                self._look_ahead(self.pos[layer], np.array(logits))
+            else:
+                self._predict_next(self.pos[layer], ids.reshape(-1).astype(np.int64), logits)
         # experts whose prefetch is still in flight: wait (never read twice); demand-read on failure
         reads = [] if early_futs else list(plan.reads)
         if plan.waits:
@@ -439,7 +483,7 @@ class CacheRuntime:
             # compared against a baseline that differs only in prefetching.
             mx.async_eval(out)
         if ahead:
-            if not self.early:
+            if not self.early and not self.look:
                 self._predict_next(self.pos[layer], ids.reshape(-1).astype(np.int64), logits)
         elif phase == "prefill":
             # temporal context for the first decode token: the prompt's last (two) routed rows
