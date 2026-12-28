@@ -171,11 +171,12 @@ def busy_ns(results) -> int:
 
 
 class LayerMajorPrefill:
-    def __init__(self, rt, *, hot: np.ndarray | None = None, ahead_min_tokens: int = 129, max_queued: int = 2):
+    def __init__(self, rt, *, hot: np.ndarray | None = None, ahead_min_tokens: int = 129, max_queued: int = 0):
         """hot: [n_moe, E] popularity counts ordering the read-ahead (None: expert-number order).
         ahead_min_tokens: shorter prompts use too few experts per layer to read ahead blindly.
-        max_queued: chunks handed to the GPU ahead of the one it is working on. Each queued chunk holds its working
-        memory (attention over a long context, expert outputs); without a limit that piles up on long prompts."""
+        max_queued: chunks handed to the GPU ahead of the one it is working on. 0: wait for each chunk. With 2, prompts of 1,100-2,000
+        tokens locked up the GPU ("firmware-detected lockup", macOS 27.0.1, MLX 0.32.5), about once per 28 of them in a row; waiting
+        costs no measurable time (reports/gpu_lockup.md). It also limits the working memory that queued chunks hold."""
         self.rt = rt
         self.stage = StageBuffers(rt.store, rt.pool.host, workers=rt.io_workers)
         L, E = len(rt.moe), rt.E

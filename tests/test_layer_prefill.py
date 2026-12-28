@@ -294,3 +294,32 @@ def test_recording_routes_does_not_keep_full_router_outputs_alive(tiny_spec, tin
     full = len(p) * len(tiny_spec.moe_layers) * tiny_spec.num_experts * 4
     assert extra < full / 2, (extra, full)
     close_engine(e)
+
+
+@pytest.mark.parametrize("queued", [None, 1, 2])
+def test_no_chunk_is_queued_behind_another_by_default(tiny_spec, tiny_manifest, refs, monkeypatch, queued):
+    """Several chunks in flight locked up the GPU on real long prompts (reports/gpu_lockup.md). The queue length never changes an output."""
+    e = _engine(tiny_spec, tiny_manifest)
+    assert e.prefiller.max_queued == 0
+    if queued is not None:
+        e.prefiller.max_queued = queued
+    open_, most, launch, wait = [0], [0], mx.async_eval, mx.eval
+
+    def launched(*a):
+        open_[0] += 1
+        most[0] = max(most[0], open_[0])
+        launch(*a)
+
+    def waited(*a):
+        open_[0] = 0
+        wait(*a)
+
+    try:
+        with monkeypatch.context() as m:
+            m.setattr("runtime.mlx.prefill.mx.async_eval", launched)
+            m.setattr("runtime.mlx.prefill.mx.eval", waited)
+            g = generate(e, LONG[-1], 1, prefill_chunk=CHUNK)              # the prompt only: decoding launches kernels of its own
+        assert g.tokens == refs[-1].tokens[:1] and np.array_equal(g.routes["prefill"][2], refs[-1].routes["prefill"][2])
+        assert (most[0] == 1) if queued is None else (most[0] > 1), most
+    finally:
+        close_engine(e)
