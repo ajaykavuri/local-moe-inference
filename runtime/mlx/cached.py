@@ -300,6 +300,25 @@ class CacheRuntime:
                 continue
             self.pending[layer * self.E + e] = fut
 
+    def _issue_prefetch_rows(self, target_pos: int, scores: np.ndarray):
+        """Several tokens at once (speculative decoding), [T, E]: every token's best guess first, then every token's second, ..."""
+        layer, seen = self.moe[target_pos], set()
+        tops = [self.predictor.top(s, self.M) for s in scores]
+        for r in range(self.M):
+            for s, top in zip(scores, tops):
+                e = int(top[r])
+                if e in seen or s[e] < self.min_score:
+                    continue
+                seen.add(e)
+                slot = self.cache.prefetch_reserve(layer, e)
+                if slot is None:
+                    continue
+                fut = self.io.submit(layer, e, slot, "prefetch")
+                if fut is None:
+                    self.cache.prefetch_done(layer, e, ok=False)
+                    continue
+                self.pending[layer * self.E + e] = fut
+
     def _cancel_stale(self, layer: int, needed: set):
         for k, fut in list(self.pending.items()):
             l, e = divmod(k, self.E)
@@ -317,8 +336,12 @@ class CacheRuntime:
         layer (or layer 0 of the next token after the last layer)."""
         p = self.predictor
         if self.from_x:
-            t = self._next(pos)
-            return self._issue_prefetch(t, p.score(t, np.array(logits)))
+            t, z = self._next(pos), np.array(logits)
+            if z.ndim == 1:
+                return self._issue_prefetch(t, p.score(t, z))
+            if t == 0:
+                return None              # which of these tokens is the last right one is not known yet
+            return self._issue_prefetch_rows(t, p.score(t, z))
         L = len(self.moe)
         self.cur[pos] = routes
         if pos + 1 < L:

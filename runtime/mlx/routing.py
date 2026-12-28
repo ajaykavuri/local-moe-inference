@@ -74,9 +74,11 @@ class RouteRecorder:
         self.uninstall()
         return False
 
-    def flush(self, phase: str, start_pos: int) -> None:
-        """Call after the forward has been evaluated."""
+    def flush(self, phase: str, start_pos: int, n: int | None = None) -> None:
+        """Call after the forward has been evaluated. n: record its first n tokens only (the rest were rejected drafts)."""
         self._append(self._pending, phase, start_pos)
+        if n is not None:
+            self.steps[-1] |= {k: self.steps[-1][k][:n] for k in ("experts", "weights")}
         self._pending.clear()
 
     def add_step(self, routes: dict, phase: str, start_pos: int) -> None:

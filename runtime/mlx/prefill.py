@@ -185,6 +185,9 @@ class LayerMajorPrefill:
         self.order = np.argsort(-hot, axis=1, kind="stable")
         self.ahead_min_tokens = ahead_min_tokens
         self.max_queued = max_queued
+        self.capture: tuple = ()        # layers whose outputs a drafter wants; `run` leaves them in `captured`, [1, n, d * layers],
+        self.captured = None            # for the last `capture_tokens` prompt tokens (the drafter's attention window)
+        self.capture_tokens = 2047
         self.lean = False       # one buffer instead of two: half the memory, no overlap of reads with compute, same outputs
 
     def reset(self) -> None:
@@ -192,6 +195,16 @@ class LayerMajorPrefill:
 
     def close(self) -> None:
         self.stage.close()
+
+    def _grab(self, got: dict, i: int, xs: list) -> None:
+        if i in self.capture:
+            parts, need = [], self.capture_tokens
+            for x in reversed(xs):
+                if need > 0:
+                    parts.append(x[:, -need:])
+                    need -= x.shape[1]
+            got[i] = mx.concatenate(parts[::-1], axis=1)
+            mx.async_eval(got[i])                   # a copy: the chunks themselves can be freed
 
     def run(self, lm, prompt_ids: list[int], kv: list, chunk: int, rec=None, start: int = 0,
             all_hidden: bool = False):
@@ -214,6 +227,7 @@ class LayerMajorPrefill:
         C, n_layers = len(xs), len(model.layers)
         routes: list[dict] = [{} for _ in xs]         # per chunk, for the recorder
         results = []
+        got = {}
         b, used = 0, None                             # buffer of the next MoE layer / buffer the GPU may still read
         if ahead:
             stage.begin(b, rt.moe[0], self.order[0])
@@ -234,6 +248,7 @@ class LayerMajorPrefill:
                 if c >= self.max_queued:
                     mx.eval(xs[c - self.max_queued])
             if pos is None:
+                self._grab(got, i, xs)
                 continue
 
             t0 = time.perf_counter_ns()
@@ -300,10 +315,12 @@ class LayerMajorPrefill:
                 mx.async_eval(xs[c])
                 if c >= self.max_queued and c - self.max_queued in todo:
                     mx.eval(xs[c - self.max_queued])
+            self._grab(got, i, xs)
             used, b = b, b if lean else 1 - b         # lean: free again after the next layer's router readback, just above
 
         h = [model.norm(x) for x in xs] if all_hidden else model.norm(xs[-1])
-        mx.eval(h, [c.state for c in kv])
+        self.captured = mx.concatenate([got[i] for i in self.capture], axis=-1) if self.capture else None
+        mx.eval(h, [c.state for c in kv], *([self.captured] if self.capture else []))
         if used is not None:
             stage.release(used)
         st.stage_busy_ns += busy_ns(results)

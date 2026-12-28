@@ -4,6 +4,7 @@
 """
 
 import json
+from functools import partial
 
 import numpy as np
 import pytest
@@ -99,6 +100,11 @@ CACHED = {
     # S3.3: reads submitted early from the activation predictor, on top of layer-major prefill
     "3gb-activation-prefetch-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="activation",
                                            prefill_order="layer", prefill_ahead_min_tokens=129),
+    # S4.3: speculative decoding; verified tokens must equal one-token decoding bit for bit. "copy" needs no extra model, so it runs anywhere
+    "3gb-speculative-copy-activation-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="activation",
+                                                   prefill_order="layer", prefill_ahead_min_tokens=129, draft="copy"),
+    "3gb-speculative-dflash-activation-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="activation",
+                                                     prefill_order="layer", prefill_ahead_min_tokens=129, draft="dflash"),
     # S3.5: the adaptive budget, driven by a scripted memory reading so that the cache grows and shrinks every few tokens whatever
     # the machine's real state is (resizes happen between decode steps and before prompts)
     "adaptive-scripted-resizes-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch=None,
@@ -144,8 +150,23 @@ def cached_engine(request, real_spec, real_manifest):
 
         eng.budget = BudgetManager(eng, BudgetConfig(min_bytes=int(1.0e9), max_bytes=int(4.0e9), grow_after_s=0, cooldown_s=0),
                                    probe=_ScriptedMemory(), clock=_ScriptedMemory.clock)
-    eng.golden_cfg = c
+    eng.golden_cfg, eng.drafter = c, None
+    if c.get("draft") == "copy":
+        from runtime.mlx.speculative import CopyDrafter
+
+        eng.drafter = CopyDrafter()
+    elif c.get("draft") == "dflash":
+        from benchmarks.latency.spec_ab import dflash_path
+        from runtime.mlx.speculative import DFlashDrafter
+
+        try:
+            eng.drafter = DFlashDrafter(eng.lm, dflash_path())
+        except FileNotFoundError:                       # huggingface_hub's LocalEntryNotFoundError is one
+            close_engine(eng)
+            pytest.skip("draft model not downloaded (incoai/Flint-DFlash2)")
     yield eng
+    if eng.drafter is not None:
+        eng.drafter.close()
     close_engine(eng)
 
 
@@ -171,13 +192,22 @@ def test_cached_matches_golden(cached_engine, meta, rid):
     c = cached_engine.golden_cfg
     limit = int((max(c["budget_gb"], 4.0 if c.get("scripted_budget") else 0) * 1e9 + 300 * 1.4e6) + 4 * 2**30)
     g = load_golden(GDIR / f"{rid}.npz")
+    if c.get("draft"):
+        from runtime.mlx.speculative import generate_speculative
+
+        limit += 2**30                                  # the draft model
+        run = partial(generate_speculative, drafter=cached_engine.drafter, k=7)
+    else:
+        run = generate
     with MemWatch(max_footprint=limit, max_swap_growth=2**30) as w:
-        out = generate(cached_engine, g["prompt_ids"].tolist(), meta["max_new_tokens"],
-                       prefill_chunk=meta["prefill_chunk"], topk=meta["topk_logits"])
+        out = run(cached_engine, g["prompt_ids"].tolist(), meta["max_new_tokens"],
+                  prefill_chunk=meta["prefill_chunk"], topk=meta["topk_logits"])
     errs = compare(g, result_to_arrays(out))
     assert not errs, errs
     rt = cached_engine.runtime
     assert not rt.cache.pins and not rt.pending
+    if c.get("draft") == "dflash":
+        assert out.spec.accepted > 0
     if c.get("scripted_budget"):
         assert rt.stats.resizes > 0
         assert 1.0e9 - rt.pool.expert_nbytes <= rt.cfg.capacity_slots * rt.pool.expert_nbytes <= 4.0e9

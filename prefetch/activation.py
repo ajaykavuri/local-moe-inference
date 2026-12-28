@@ -85,10 +85,13 @@ class EnginePredictor:
         return sum(m.nbytes for m in self.maps) + sum(o.nbytes for o in self.offset) + self.bias.nbytes
 
     def logits(self, target: int, x):
-        """Lazy GPU array [E] for MoE layer position `target`, from the router input x [..., d] of the MoE layer before it."""
+        """Lazy GPU array [E] for MoE layer position `target`, from the router input x [..., d] of the MoE layer before it; [T, E] for T > 1 tokens."""
         import mlx.core as mx
 
-        return (self.maps[target] @ x.reshape(-1, x.shape[-1])[-1].astype(mx.bfloat16)).astype(mx.float32) + self.offset[target]
+        x = x.reshape(-1, x.shape[-1]).astype(mx.bfloat16)
+        if len(x) > 1:
+            return (x @ self.maps[target].T).astype(mx.float32) + self.offset[target]
+        return (self.maps[target] @ x[0]).astype(mx.float32) + self.offset[target]
 
     def score(self, target: int, logits: np.ndarray) -> np.ndarray:
         return sigmoid(logits) + self.bias[target]
