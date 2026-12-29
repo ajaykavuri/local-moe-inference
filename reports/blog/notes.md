@@ -102,6 +102,9 @@ Raw material, not a draft. All numbers: MacBook Pro M4 Pro, 24 GB, `flint-mixed-
 - Safe claim: one laptop, one user, exact outputs, all the numbers including the bad ones
 
 ## A lead for later
+- Letting the GPU wait for the CPU inside a kernel, instead of stopping at each of the 47 expert layers: 9 ms less per pass in a test with made-up weights, same bits. Not in the engine yet
+  - Idea from nanoattention (github.com/justrach/nanoattention), which does it once per token
+  - Trap: the CPU saw nothing until the kernel ended; it took the coherent-memory trick from MLX's own fences
 - Evicting by "which experts usually follow the ones just used": about 11% fewer misses than now, no drafts needed. Simulation only
 
 ## Papers to credit
