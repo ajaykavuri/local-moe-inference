@@ -1,0 +1,45 @@
+{
+ "best_params": {
+  "spatial": {
+   "alpha": 0.05
+  },
+  "temporal": {
+   "alpha": 0.05
+  },
+  "combined": {
+   "w_spatial": 0.8,
+   "w_temporal": 0.2,
+   "w_unigram": 0.0,
+   "alpha": 0.05
+  },
+  "trigram": {
+   "w_spatial": 0.8,
+   "w_temporal": 0.2,
+   "w_unigram": 0.0,
+   "alpha": 0.05,
+   "tri_min_count": 1,
+   "alpha_tri": 0.25
+  },
+  "online": {
+   "nodecay": {
+    "w_spatial": 0.8,
+    "w_temporal": 0.2,
+    "w_unigram": 0.0,
+    "alpha": 0.05,
+    "online": "nodecay",
+    "online_gamma": 1.0,
+    "online_weight": 1.0
+   },
+   "decay": {
+    "w_spatial": 0.8,
+    "w_temporal": 0.2,
+    "w_unigram": 0.0,
+    "alpha": 0.05,
+    "online": "decay",
+    "online_gamma": 0.97,
+    "online_weight": 16.0
+   }
+  }
+ },
+ "test_recall8_trigram": 0.5975288993131178
+}

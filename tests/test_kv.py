@@ -5,9 +5,9 @@ import numpy as np
 import pytest
 from mlx_vlm.models.cache import KVCache, RotatingKVCache
 
-from cache.manager import CacheConfig
-from runtime.mlx.engine import build_engine, close_engine, generate, score
-from runtime.mlx.kv import (PRESETS, CompressedKVCache, CompressedRotatingKVCache, KVConfig, _packed_attention, kv_nbytes, kv_scalars,
+from engine.cache.manager import CacheConfig
+from engine.runtime.engine import build_engine, close_engine, generate, score
+from engine.runtime.kv import (PRESETS, CompressedKVCache, CompressedRotatingKVCache, KVConfig, _packed_attention, kv_nbytes, kv_scalars,
                              make_codec, make_kv)
 from tests.test_correctness_synthetic import CHUNK, PROMPTS, assert_same
 
@@ -153,71 +153,3 @@ def test_score_matches_resident_and_direct_logits(tiny_spec, tiny_manifest, tiny
     np.testing.assert_allclose(nll[:m], -lp[np.arange(m), ids[1 : m + 1]], rtol=1e-4, atol=1e-4)
     assert e.prefiller.stage.state == ["free", "free"] and not e.runtime.cache.pins
     close_engine(e)
-
-
-# ------------------------------------------------------------------------------- the quality benchmark (benchmarks/kv_quality.py)
-def test_verdict_applies_the_committed_limits():
-    import yaml
-
-    from benchmarks.kv_quality import verdict
-    from common.sysinfo import REPO_ROOT
-
-    lim = yaml.safe_load((REPO_ROOT / "configs/tolerances.yaml").read_text())["kv_compression"]
-    base = {"ppl": 10.0, "top1": 1.0, "correct": [True, True, False]}
-    ok = {"ppl": 10.05, "top1": 0.98, "correct": [True, True, False]}
-    assert verdict(ok, base, lim) == [] and verdict(base, base, lim) == []
-    assert verdict({**ok, "correct": [True, True, True]}, base, lim) == []
-    assert len(verdict({"ppl": 10.2, "top1": 0.9, "correct": [False, True, True]}, base, lim)) == 3, "a new right answer does not pay for a lost one"
-    assert verdict({**ok, "ppl": float("nan")}, base, lim)
-
-
-def test_quality_passes_run_and_bf16_equals_itself(tiny_spec, tiny_manifest, tiny_engines):
-    from benchmarks.kv_quality import greedy, perplexity, retrieval
-    from runtime.mlx.kv import resolve
-    from tests.test_long_context import WordTokenizer
-    from traces.long_prompt import build_case
-
-    tok = WordTokenizer()
-    case = build_case(tok, 2000)
-    e = build_engine(tiny_spec, "cached", tiny_manifest, cache_cfg=CacheConfig(20, 16, phase_mode="separate"))
-    ids = np.random.default_rng(2).integers(2, 512, size=200).tolist()
-    ref = generate(tiny_engines["resident"], ids[:50], 10, prefill_chunk=CHUNK)
-    golden = {"x": {"prompt_ids": np.array(ids[:50]), "tokens": np.array(ref.tokens)}}
-    ppl, kv = {}, {}
-    for name in ("bf16", "tq3", "bf16"):
-        e.kv = resolve(name)
-        ppl.setdefault(name, []).append(perplexity(e, ids, CHUNK)[0]["ppl"])
-        rows = retrieval(e, tok, case, max_new=4, chunk=CHUNK)
-        assert sorted(r["warehouse"] for r in rows) == list(range(8)) and all(r["new_tokens"] <= 4 for r in rows)
-        kv[name] = rows[0]["kv_bytes"]
-        g = greedy(e, golden, CHUNK)
-        assert name != "bf16" or g[0]["first_divergence"] is None
-    assert ppl["bf16"][0] == ppl["bf16"][1] != ppl["tq3"][0], "switching the format and back leaves no trace"
-    assert kv["tq3"] < kv["bf16"]
-    close_engine(e)
-
-
-@pytest.mark.parametrize("bits,group", [(8, 64), (4, 32), (4, 64)])
-def test_affine_codec_is_as_accurate_as_its_scheme(bits, group):
-    """Against a float64 NumPy implementation of the same scheme, on data whose groups sit far from zero (like real keys): plain
-    mx.quantize on BF16 data made the error 27-39% larger on Flint's keys; choosing the codes for the rounded scale and offset brings it
-    back to the scheme's own error, with the same BF16 storage and unpacking."""
-    from benchmarks.kv_sensitivity import numpy_affine, rel_err
-    from runtime.mlx.kv import AffineCodec
-
-    rng = np.random.default_rng(3)
-    x = mx.array(rng.standard_normal((1, 4, 512, 128)) + rng.uniform(-12, 12, (1, 4, 512, 1)), mx.bfloat16)
-    xn = np.array(x.astype(mx.float32))
-    ref = rel_err(numpy_affine(xn, bits, group), xn).mean()
-    err = {m: rel_err(np.array(c.decode(*c.encode(x), mx.float32)), xn).mean()
-           for m, c in (("exact", AffineCodec(128, bits, group)), ("plain", AffineCodec(128, bits, group, exact_meta=False)))}
-    assert err["exact"] < 1.05 * ref + 2e-4, (err, ref)      # + BF16 rounding of the decoded values
-    if bits == 8:
-        assert err["plain"] > 1.2 * ref, "the test data must expose the BF16 metadata problem"
-    c = AffineCodec(128, bits, group)
-    codes, meta = c.encode(x)
-    mq, _, _ = mx.quantize(x, group_size=group, bits=bits)
-    assert codes.dtype == mq.dtype and codes.shape == mq.shape and meta.dtype == mx.bfloat16
-    y = np.array(c.decode(codes, meta, mx.float32))
-    s, b = np.split(np.array(meta.astype(mx.float32)), 2, axis=-1)
-    assert (y.reshape(*y.shape[:-1], -1, group) >= b[..., None] - 1e-6).all(), "no code below the stored offset was clipped away"

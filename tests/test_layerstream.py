@@ -3,8 +3,8 @@
 import numpy as np
 import pytest
 
-from runtime.mlx.engine import generate
-from runtime.mlx.layerstream import LayerStreamer, stream_generate
+from engine.runtime.engine import generate
+from engine.runtime.layerstream import LayerStreamer, stream_generate
 
 pytestmark = pytest.mark.synthetic
 

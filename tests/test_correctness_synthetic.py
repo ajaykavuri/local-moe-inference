@@ -6,8 +6,8 @@ import time
 import numpy as np
 import pytest
 
-from runtime.mlx.engine import build_engine, generate
-from storage.io.store import ExpertStore
+from engine.runtime.engine import build_engine, generate
+from engine.storage.io.store import ExpertStore
 
 pytestmark = pytest.mark.synthetic
 

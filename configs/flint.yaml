@@ -3,7 +3,7 @@ model:
   revision: b1c305855ae7c3464813815be4dbd544b22c36aa
   quantization: mixed-3-4bit (routed experts 3-bit g64; attention/shared/dense 4-bit; embeddings 8-bit; router BF16)
 
-manifest: storage/manifest/flint-b1c3058.json
+manifest: engine/storage/manifest/flint-b1c3058.json
 
 runtime:
   prefill_chunk: 512        # tokens per prefill forward; prompts longer than this exercise multi-chunk prefill

@@ -5,9 +5,9 @@ real-checkpoint noise sources, of which there should be none without prefetch)."
 import numpy as np
 import pytest
 
-from cache.manager import CacheConfig
-from cache.sim import Dataset, Trace, replay
-from runtime.mlx.engine import build_engine, close_engine, generate
+from engine.cache.manager import CacheConfig
+from engine.cache.sim import Dataset, Trace, replay
+from engine.runtime.engine import build_engine, close_engine, generate
 from tests.test_correctness_synthetic import CHUNK, NEW_TOKENS, PROMPTS
 
 pytestmark = pytest.mark.synthetic

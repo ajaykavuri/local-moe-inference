@@ -9,9 +9,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from storage.io.store import ExpertStore, StoreIntegrityError
-from storage.packer import pack
-from storage.packer.pack import PackedStore, build_packed
+from engine.storage.io.store import ExpertStore, StoreIntegrityError
+from engine.storage.packer import pack
+from engine.storage.packer.pack import PackedStore, build_packed
 
 
 @pytest.fixture(scope="module")
@@ -103,8 +103,8 @@ def test_refuses_without_disk_margin(tiny_spec, tiny_manifest, tmp_path, monkeyp
 
 @pytest.mark.synthetic
 def test_cached_engine_bit_exact_on_packed_store(tiny_spec, tiny_manifest, tiny_engines, tiny_packed):
-    from cache.manager import CacheConfig
-    from runtime.mlx.engine import build_engine, close_engine, generate
+    from engine.cache.manager import CacheConfig
+    from engine.runtime.engine import build_engine, close_engine, generate
     from tests.test_correctness_synthetic import CHUNK, NEW_TOKENS, PROMPTS, assert_same
 
     e = build_engine(tiny_spec, "cached", tiny_manifest, cache_cfg=CacheConfig(12, 16, phase_mode="separate"),
@@ -120,7 +120,7 @@ def test_cached_engine_bit_exact_on_packed_store(tiny_spec, tiny_manifest, tiny_
 def test_real_packed_store_matches_every_expert(real_spec, real_manifest):
     out = pack.default_out(Path(__file__).resolve().parents[2] / "configs/flint.yaml")
     if not (out / "manifest.json").exists():
-        pytest.skip(f"packed store not built: python -m storage.packer.pack --out {out}")
+        pytest.skip(f"packed store not built: python -m engine.storage.packer.pack --out {out}")
     src = ExpertStore(real_manifest, real_spec.path, nocache=True)
     with PackedStore(out, ckpt_path=real_spec.path, nocache=True) as ps:
         assert ps.manifest["revision"] == real_spec.revision
@@ -133,7 +133,7 @@ def test_real_packed_store_matches_every_expert(real_spec, real_manifest):
                 for r in src.roles:
                     assert np.array_equal(a[r], b[r]), (l, e0, r)
                 for i, e in enumerate(ids):                     # and the Sprint 1 checksum
-                    from storage.manifest.build import expert_checksum
+                    from engine.storage.manifest.build import expert_checksum
 
                     assert expert_checksum(memoryview(b[r][i]).cast("B") for r in ps.roles) == \
                         ps.manifest["expert_checksums"][str(l)][e]

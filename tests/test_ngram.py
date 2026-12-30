@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from prefetch.ngram import NgramConfig, NgramPredictor, _Trigrams
+from engine.prefetch.ngram import NgramConfig, NgramPredictor, _Trigrams
 
 pytestmark = pytest.mark.synthetic
 E, L = 16, 3

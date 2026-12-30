@@ -5,9 +5,9 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from cache.manager import CacheConfig, SlotCache
-from runtime.mlx.budget import LEAN_MLX_CACHE, BudgetConfig, BudgetManager
-from runtime.mlx.engine import DEFAULT_MLX_CACHE_LIMIT, build_engine, close_engine, generate
+from engine.cache.manager import CacheConfig, SlotCache
+from engine.runtime.budget import LEAN_MLX_CACHE, BudgetConfig, BudgetManager
+from engine.runtime.engine import DEFAULT_MLX_CACHE_LIMIT, build_engine, close_engine, generate
 from tests.test_correctness_synthetic import CHUNK, NEW_TOKENS, PROMPTS, assert_same
 
 pytestmark = pytest.mark.synthetic
@@ -305,7 +305,7 @@ def test_pressure_and_swap_growth_count_as_shortage():
 
 
 def test_kv_fallback_only_at_the_minimum_and_only_if_configured(tiny_spec, tiny_manifest):
-    from runtime.mlx.kv import CompressedKVCache, kv_nbytes
+    from engine.runtime.kv import CompressedKVCache, kv_nbytes
 
     e = build_engine(tiny_spec, "cached", tiny_manifest, cache_cfg=CacheConfig(30, 16, phase_mode="separate"), prefill_order="layer")
     nb = e.runtime.pool.expert_nbytes

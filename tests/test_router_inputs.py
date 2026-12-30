@@ -4,10 +4,10 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from cache.manager import CacheConfig
-from runtime.mlx.engine import build_engine, close_engine, generate
+from engine.cache.manager import CacheConfig
+from engine.runtime.engine import build_engine, close_engine, generate
 from tests.test_correctness_synthetic import CHUNK, NEW_TOKENS, PROMPTS, assert_same
-from traces.router_inputs import RouterInputs, bf16_to_f32
+from engine.traces.router_inputs import RouterInputs, bf16_to_f32
 
 pytestmark = pytest.mark.synthetic
 

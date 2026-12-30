@@ -1,4 +1,4 @@
-"""Regression test for the slot-remap bit-exactness rule (runtime/mlx/offload.py docstring).
+"""Regression test for the slot-remap bit-exactness rule (engine/runtime/offload.py docstring).
 
 Real Flint routed-expert shapes (hidden 2048, moe_intermediate 512, 256 experts, top-6, 3-bit
 g64) with random weights. Covers decode (L=1), the mlx-vlm "exact" short-block path (L=2..8),

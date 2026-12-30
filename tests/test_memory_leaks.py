@@ -10,9 +10,9 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from runtime.mlx.engine import DEFAULT_MLX_CACHE_LIMIT, build_engine, generate
-from runtime.mlx.layerstream import LayerStreamer, stream_generate
-from runtime.mlx.routing import route_hook_installed
+from engine.runtime.engine import DEFAULT_MLX_CACHE_LIMIT, build_engine, generate
+from engine.runtime.layerstream import LayerStreamer, stream_generate
+from engine.runtime.routing import route_hook_installed
 
 pytestmark = pytest.mark.synthetic
 
@@ -60,7 +60,7 @@ def test_hook_removed_and_slots_released_on_error(tiny_spec, tiny_manifest):
 
 
 def test_double_install_refused(tiny_spec, tiny_engines):
-    from runtime.mlx.routing import RouteRecorder
+    from engine.runtime.routing import RouteRecorder
 
     lm = tiny_engines["resident"].lm
     with RouteRecorder(tiny_spec.moe_layers).install(lm):
@@ -100,8 +100,8 @@ def test_closed_cached_engines_free_their_pool(tiny_spec, tiny_manifest, order):
     """Building and closing cached engines in one process (as the golden tests do) must not accumulate pools."""
     import weakref
 
-    from cache.manager import CacheConfig
-    from runtime.mlx.engine import close_engine
+    from engine.cache.manager import CacheConfig
+    from engine.runtime.engine import close_engine
 
     mx.clear_cache()
     base = mx.get_active_memory()
