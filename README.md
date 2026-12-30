@@ -13,6 +13,21 @@ python -m storage.manifest.build          # expert manifest over the original sh
 
 Checkpoint: `mlx-community/flint-mixed-3-4bit` @ `b1c3058` (pinned in `configs/flint.yaml`).
 
+## Chat
+
+```bash
+uv run python -m chat
+```
+
+Loads Flint once and then works like a shell: type a message, read the answer, ask on. Ctrl-C stops an answer, `/new` starts over, `/exit` leaves,
+`/help` lists the rest. Nothing is saved. It uses the fastest setup described below; `--memory auto` (default) takes the 8.3 GB expert cache
+if about 14.5 GB are free and the 3.3 GB one otherwise, and gives memory back while it runs if the Mac gets short of it.
+
+Needed once: the packed experts (`python -m storage.packer.pack`, 16.6 GB). Without the draft model and the look-ahead tables (see "Fastest
+configuration") the chat still works, only slower, and says how to get them.
+
+For another interface, use `chat/session.py`: `ChatSession.send(text)` yields events (pieces of text, then the statistics) and knows nothing about the terminal.
+
 ## Execution modes (`runtime/mlx/engine.py`)
 
 | mode | experiment | what is resident | memory |

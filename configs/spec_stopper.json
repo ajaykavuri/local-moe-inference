@@ -162,5 +162,48 @@
   "fitted_on": [
    "runs/s5_calib_83.jsonl"
   ]
+ },
+ "dflash|3.3 GB|pf=look,w=1,g,sampled": {
+  "cost_ms": [
+   0.0,
+   67.39,
+   112.17,
+   153.38,
+   194.6,
+   232.87,
+   271.14,
+   309.42,
+   347.69
+  ],
+  "draft_ms": 5.7,
+  "calib": [
+   0.96,
+   1.8
+  ],
+  "fitted_on": [
+   "runs/s5_calib_t_3.3.jsonl"
+  ],
+  "pays": false
+ },
+ "dflash|8.3 GB|pf=look,w=1,g,sampled": {
+  "cost_ms": [
+   0.0,
+   42.79,
+   60.43,
+   76.72,
+   93.01,
+   108.02,
+   123.02,
+   138.02,
+   153.03
+  ],
+  "draft_ms": 5.68,
+  "calib": [
+   0.96,
+   1.8
+  ],
+  "fitted_on": [
+   "runs/s5_calib_t_8.3.jsonl"
+  ]
  }
 }

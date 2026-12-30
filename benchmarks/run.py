@@ -23,6 +23,7 @@ from common.memwatch import MemWatch
 from common.pagecache import evict_checkpoint
 from common.sysinfo import run_manifest
 from runtime.mlx.engine import build_engine, generate
+from runtime.mlx.profiles import ACTIVATION_MAPS, tuned_policy_kw
 from storage.manifest.build import manifest_path_from_config
 from traces.prompts import load_suite, render
 
@@ -216,20 +217,6 @@ def cached_engine_kwargs(a, spec, manifest) -> dict:
     pd = kw.pop("predictor_desc", None)
     kw["predictor_desc"] = pd
     return kw
-
-
-ACTIVATION_MAPS = Path(__file__).resolve().parent.parent / "runs/activation_maps.npz"       # written by prefetch.activation_eval
-
-
-def tuned_policy_kw(policy: str, budget_gb: float) -> dict:
-    """Policy parameters chosen on the VAL split by `python -m cache.tune` for this budget."""
-    from common.sysinfo import REPO_ROOT
-
-    t = json.loads((REPO_ROOT / "configs/cache_tuned.json").read_text())["budgets"]
-    key = min(t, key=lambda k: abs(float(k) - budget_gb))
-    if abs(float(key) - budget_gb) > 1e-6:
-        raise SystemExit(f"no tuned parameters for {budget_gb} GB (tuned: {sorted(t)}); run cache.tune")
-    return t[key][policy]["policy_kw"]
 
 
 def trained_predictor(config, tier: str, spec):

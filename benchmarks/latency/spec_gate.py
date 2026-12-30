@@ -35,7 +35,7 @@ def load(files) -> tuple[list, dict, list]:
 def twin(arm: str, arms: dict) -> str:
     """The plain arm on the same engine."""
     a = arms[arm]
-    return next(k for k, b in arms.items() if b["kind"] == "plain" and (b["pf"], b["w"], b.get("g", 0)) == (a["pf"], a["w"], a.get("g", 0)))
+    return next(k for k, b in arms.items() if b["kind"] == "plain" and (b["pf"], b["w"], b.get("g", 0), b.get("t", 0)) == (a["pf"], a["w"], a.get("g", 0), a.get("t", 0)))
 
 
 def projected(r) -> float:

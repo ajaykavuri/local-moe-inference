@@ -243,8 +243,13 @@ class Drafter:
     name = "none"
     capture: tuple = ()          # layers whose outputs it needs
     nbytes = 0                   # memory it takes, to be taken out of the expert cache
+    fed = 0                      # how many tokens of the conversation it has seen (kept up to date by `speculative_steps`)
 
-    def start(self, prompt_ids, hidden) -> None: ...
+    def start(self, prompt_ids, hidden, before: int = 0) -> None: ...
+    """A new conversation, or one it knows nothing of: `before` tokens came earlier."""
+    def extend(self, prompt_ids, hidden, before: int) -> None:
+        """The next message of the conversation it has followed so far (`before` tokens)."""
+        self.start(prompt_ids, hidden, before)
     def propose(self, last: int, k: int) -> tuple[list[int], list[float]]:
         return [], []
     def committed(self, tokens, hidden) -> None: ...
@@ -262,8 +267,11 @@ class CopyDrafter(Drafter):
     def __init__(self, nmax: int = 4, nmin: int = 2, conf=(0.0, 0.2, 0.45, 0.6, 0.75)):
         self.nmax, self.nmin, self.conf = nmax, nmin, conf
 
-    def start(self, prompt_ids, hidden):
+    def start(self, prompt_ids, hidden, before=0):
         self.ctx, self.at = [], {}
+        self._push(prompt_ids)
+
+    def extend(self, prompt_ids, hidden, before):
         self._push(prompt_ids)
 
     def _push(self, toks):
@@ -318,11 +326,17 @@ class DFlashDrafter(Drafter):
         self.capture = tuple(self.cfg.target_layer_ids)
         self.kmax = self.cfg.block_size - 1
 
-    def start(self, prompt_ids, hidden):
+    def start(self, prompt_ids, hidden, before=0):
         self.kv = self.m.make_cache()
         self.pending = hidden
         for c in self.kv:                               # hidden holds the end of the prompt only (the drafter's window)
-            c.offset = len(prompt_ids) - hidden.shape[1]
+            c.offset = before + len(prompt_ids) - hidden.shape[1]
+
+    def extend(self, prompt_ids, hidden, before):
+        if hidden.shape[1] < len(prompt_ids):           # longer than the window: nothing older is visible to it any more
+            self.start(prompt_ids, hidden, before)
+        else:
+            self.committed(prompt_ids, hidden)
 
     def committed(self, tokens, hidden):
         self.pending = hidden if self.pending is None else mx.concatenate([self.pending, hidden], axis=1)
@@ -365,7 +379,7 @@ class SelfDrafter(Drafter):
     def __init__(self, eng):
         self.eng, self.routes = eng, None
 
-    def start(self, prompt_ids, hidden):
+    def start(self, prompt_ids, hidden, before=0):
         self.kv = None
 
     def propose(self, last, k):
@@ -457,7 +471,7 @@ class StallDrafter(Drafter):
         self.eng, self.ahead, self.floor, self.piece_s = eng, ahead, floor, piece_s
         self.pieces = self.kept = self.restarts = 0
 
-    def start(self, prompt_ids, hidden):
+    def start(self, prompt_ids, hidden, before=0):
         self.gen, self.eng.runtime.filler = None, self.fill
 
     def stop(self):
@@ -573,12 +587,22 @@ class Stopper:
         return k_best
 
 
-def generate_speculative(eng, prompt_ids, max_new_tokens: int, drafter: Drafter, *, stopper: Stopper | None = None, k: int = 7,
-                         prefill_chunk: int = 512, topk: int = 8, record_routes: bool = True, stop_on_eos: bool = False, head_start: bool = False):
-    """head_start: draft while the pending token's first reads are under way (HeadStart).
-    Greedy generation; tokens, logits, routes and router weights equal those of `engine.generate` (same GenResult). Its `spec` attribute
+def generate_speculative(eng, prompt_ids, max_new_tokens: int, drafter: Drafter, **kw):
+    """`speculative_steps` from beginning to end."""
+    from runtime.mlx.engine import run_to_end
+
+    return run_to_end(speculative_steps(eng, prompt_ids, max_new_tokens, drafter, **kw))
+
+
+def speculative_steps(eng, prompt_ids, max_new_tokens: int, drafter: Drafter, *, stopper: Stopper | None = None, k: int = 7,
+                      prefill_chunk: int = 512, topk: int = 8, record_routes: bool = True, stop_on_eos: bool = False, head_start: bool = False,
+                      kv: list | None = None, keep_kv: bool = False, sampling=None):
+    """Generator like `engine.generate_steps`, with the same meaning of `kv`, `keep_kv`, `sampling` and `topk`; one list of tokens per pass.
+    head_start: draft while the pending token's first reads are under way (HeadStart).
+    Tokens, logits, routes and router weights equal those of `engine.generate` (same GenResult), also when tokens are drawn: the draw at a
+    position does not depend on the pass it happens in, and a drafted token counts only if it is the drawn one. The `spec` attribute
     holds the SpecStats. decode_step_s has one entry per GENERATED token: a pass's time is shared equally by the tokens it produced."""
-    from runtime.mlx.engine import GenResult, _decode_settings, _logits_last
+    from runtime.mlx.engine import GenResult, _decode_settings, _logits_last, _rows, eos_ids
     from runtime.mlx.kv import kv_nbytes, resolve
     from runtime.mlx.routing import RouteRecorder
 
@@ -587,36 +611,54 @@ def generate_speculative(eng, prompt_ids, max_new_tokens: int, drafter: Drafter,
     if eng.gates is not None and isinstance(drafter, StallDrafter):
         raise ValueError("drafting inside the waits needs a GPU that is free during them: not with gates")
     lm, rt, st = eng.lm, eng.runtime, SpecStats()
-    eos = eng.spec.config.get("eos_token_id") or []
-    eos = set(eos if isinstance(eos, (list, tuple)) else [eos])
+    eos = eos_ids(eng)
     mods = install_row_linears(lm)
     rec = RouteRecorder(eng.spec.moe_layers) if record_routes else None         # fed by block_forward and the prefiller, no hooks
     toks, tk_ids, tk_vals, steps, t_ns = [], [], [], [], []
 
-    def emit(logits):                                    # [T, vocabulary] float32 -> top-k rows and the most likely token of each
+    def draw(logits, d, at):                             # the tokens at positions at, at + 1, ... up to the first that differs from the draft
+        rows, out = np.array(logits), []
+        for j in range(len(rows)):
+            out.append(sampling.pick(rows[j], at + j))
+            if j < len(d) and out[-1] != d[j]:
+                break
+        return out
+
+    def emit(logits, d, at):                             # [T, vocabulary] float32 -> the token after each row, and the top-k rows
+        if not topk:
+            return np.array(mx.argmax(logits, axis=-1)) if sampling is None else draw(logits, d, at), None, None
         part = mx.argpartition(-logits, kth=topk - 1, axis=-1)[:, :topk]
         vals = mx.take_along_axis(logits, part, axis=-1)
         order = mx.argsort(-vals, axis=-1)
         out = (mx.argmax(logits, axis=-1), mx.take_along_axis(part, order, axis=-1), mx.take_along_axis(vals, order, axis=-1))
         mx.eval(out)
-        return [np.array(a) for a in out]
+        nxt, ids, vals = (np.array(a) for a in out)
+        return nxt if sampling is None else draw(logits, d, at), ids, vals
 
     rt.on_request_start()
     try:
-        kv = lm.make_cache()
+        kv = lm.make_cache() if kv is None else kv
+        start = int(kv[0].offset)
         drafter.target_kv = kv
         eng.phase["phase"] = "prefill"
         eng.prefiller.capture = drafter.capture
         t0 = time.perf_counter()
-        h = eng.prefiller.run(lm, list(prompt_ids), kv, prefill_chunk, rec)
-        hid = eng.prefiller.captured
-        nxt, ids, vals = emit(_logits_last(lm, h)[None].astype(mx.float32))
-        drafter.start(list(prompt_ids), hid)
+        h = eng.prefiller.run(lm, list(prompt_ids), kv, prefill_chunk, rec, start=start)
+        hid, eng.prefiller.captured = eng.prefiller.captured, None
+        pos = start + len(prompt_ids)
+        nxt, ids, vals = emit(_logits_last(lm, h)[None].astype(mx.float32), (), pos)
+        if not start:
+            drafter.start(list(prompt_ids), hid)
+        else:                                            # after a turn that was taken back it has seen other tokens than the model
+            (drafter.extend if drafter.fed == start else drafter.start)(list(prompt_ids), hid, start)
+        drafter.fed, hid = pos, None
         ttft = time.perf_counter() - t0
         toks.append(int(nxt[0]))
-        tk_ids.append(ids[0])
-        tk_vals.append(vals[0])
-        pos, eng.phase["phase"] = len(prompt_ids), "decode"
+        if topk:
+            tk_ids.append(ids[0])
+            tk_vals.append(vals[0])
+        eng.phase["phase"] = "decode"
+        yield toks[-1:]
         while len(toks) < max_new_tokens and not (stop_on_eos and toks[-1] in eos):
             t1 = time.perf_counter_ns()
             room = min(k, max_new_tokens - len(toks) - 1)
@@ -639,7 +681,11 @@ def generate_speculative(eng, prompt_ids, max_new_tokens: int, drafter: Drafter,
                     x, rb = ahead.join(lm, d, kv)
                     ahead = (x, ahead.n)
                 h, cap = block_forward(lm, [toks[-1], *d], kv, drafter.capture, rb, rec._on_route if rec else None, ahead, eng.gates)
-                nxt, ids, vals = emit(lm.lm_head(h.astype(mx.float32))[0])
+                lg, out = lm.lm_head(h.astype(mx.float32))[0], None
+                if sampling is None:
+                    out = emit(lg, d, pos + 1)                        # one evaluation for everything
+                else:
+                    mx.eval(lg)                                       # nothing is drawn from the logits of a failed pass
                 if eng.gates is not None and eng.gates.failed():      # take the pass back and repeat it in the normal way
                     if rb is None:
                         eng.gates.undo(kv)
@@ -647,9 +693,10 @@ def generate_speculative(eng, prompt_ids, max_new_tokens: int, drafter: Drafter,
                         rb.keep(0, T)
                         rb = Rollback(kv)
                     h, cap = block_forward(lm, [toks[-1], *d], kv, drafter.capture, rb, rec._on_route if rec else None)
-                    nxt, ids, vals = emit(lm.lm_head(h.astype(mx.float32))[0])
+                    lg, out = lm.lm_head(h.astype(mx.float32))[0], None
+                nxt, ids, vals = emit(lg, d, pos + 1) if out is None else out
             n = 0
-            while n < len(d) and d[n] == int(nxt[n]):
+            while n < len(d) and d[n] == int(nxt[n]) and not (stop_on_eos and d[n] in eos):     # nothing after a stop token stays in `kv`
                 n += 1
             if rb is not None:
                 rb.keep(n + 1, T)
@@ -658,26 +705,25 @@ def generate_speculative(eng, prompt_ids, max_new_tokens: int, drafter: Drafter,
             drafter.committed([toks[-1], *d[:n]], mx.concatenate(cap, axis=-1)[:, : n + 1] if cap else None)
             for j in range(n + 1):
                 toks.append(int(nxt[j]))
-                tk_ids.append(ids[j])
-                tk_vals.append(vals[j])
+                if topk:
+                    tk_ids.append(ids[j])
+                    tk_vals.append(vals[j])
             t3 = time.perf_counter_ns()
             steps += [(t3 - t1) / 1e9 / (n + 1)] * (n + 1)
             t_ns += [t3] * (n + 1)
             pos += n + 1
+            drafter.fed = pos
             st.rounds += 1
             st.drafted += len(d)
             st.accepted += n
             st.draft_ns += t2 - t1
             st.verify_ns += t3 - t2
             st.log.append((len(d), n, [round(float(x), 4) for x in p], t2 - t1, t3 - t2, rt.stats.demand_reads + rt.cache.prefetch["used"] - r0))
-            if stop_on_eos and any(t in eos for t in toks[-n - 1 :]):
-                cut = next(i for i, t in enumerate(toks) if t in eos) + 1
-                del toks[cut:], tk_ids[cut:], tk_vals[cut:]
-                break
+            yield toks[-n - 1 :]
         routes = {ph: rec.stacked(ph) for ph in ("prefill", "decode")} if rec else {}
-        g = GenResult(prompt_ids=list(prompt_ids), tokens=toks, topk_ids=np.stack(tk_ids), topk_logits=np.stack(tk_vals), routes=routes, ttft_s=ttft,
+        g = GenResult(prompt_ids=list(prompt_ids), tokens=toks, topk_ids=_rows(tk_ids), topk_logits=_rows(tk_vals), routes=routes, ttft_s=ttft,
                       decode_step_s=steps, prefill_chunks=-(-len(prompt_ids) // prefill_chunk), hit_eos=any(t in eos for t in toks), kv_bytes=kv_nbytes(kv),
-                      decode_t_ns=t_ns)
+                      decode_t_ns=t_ns, kv=kv if keep_kv else None)
         g.spec = st
         return g
     finally:

@@ -41,6 +41,10 @@ _NEXT = {("free", "reading"), ("reading", "ready"), ("ready", "in_use"), ("in_us
          ("reading", "free"), ("ready", "free")}      # the last two: abort only
 
 
+class Cancelled(Exception):
+    """The prompt was stopped by `LayerMajorPrefill.cancel`. Some layers of the attention caches have seen it, others not."""
+
+
 class _Source:
     """IOPool reads through this: RAM copy for experts the decode cache holds, SSD for the rest."""
 
@@ -189,6 +193,7 @@ class LayerMajorPrefill:
         self.capture: tuple = ()        # layers whose outputs a drafter wants; `run` leaves them in `captured`, [1, n, d * layers],
         self.captured = None            # for the last `capture_tokens` prompt tokens (the drafter's attention window)
         self.capture_tokens = 2047
+        self.cancel = None      # function without arguments, asked before every layer: True stops the prompt with `Cancelled`
         self.lean = False       # one buffer instead of two: half the memory, no overlap of reads with compute, same outputs
 
     def reset(self) -> None:
@@ -234,6 +239,8 @@ class LayerMajorPrefill:
             stage.begin(b, rt.moe[0], self.order[0])
 
         for i, layer in enumerate(model.layers):
+            if self.cancel is not None and self.cancel():
+                raise Cancelled
             pos = rt.pos.get(i)
             idx = []
             for c in range(C):

@@ -10,6 +10,7 @@ dependencies = [
     "pyyaml>=6.0",
     "psutil>=6.0",
     "xxhash>=4.1.0",
+    "prompt-toolkit>=3.0.50",
 ]
 
 [dependency-groups]

@@ -234,15 +234,41 @@ def _decode_settings(eng: Engine):
         sys.setswitchinterval(old)
 
 
+def eos_ids(eng: Engine) -> set[int]:
+    eos = eng.spec.config.get("eos_token_id")
+    return set(eos) if isinstance(eos, (list, tuple)) else set() if eos is None else {eos}
+
+
+def _rows(rows: list) -> np.ndarray:
+    return np.stack(rows) if rows else np.zeros((0, 0))
+
+
 def _logits_last(lm, h) -> mx.array:
     # LanguageModel.__call__ casts hidden to fp32 before lm_head; we do the same on the last row.
     return lm.lm_head(h[:, -1:, :].astype(mx.float32))[0, -1]
 
 
-def generate(eng: Engine, prompt_ids: list[int], max_new_tokens: int, *, prefill_chunk: int = 512,
-             topk: int = 8, stop_on_eos: bool = False, record_routes: bool = True, kv: list | None = None,
-             keep_kv: bool = False) -> GenResult:
-    """Greedy generation. To continue a conversation, pass the previous result's `kv` (from keep_kv=True) and only
+def run_to_end(steps) -> GenResult:
+    """Everything a generator of `generate_steps` or `speculative_steps` does, without looking at the tokens on the way."""
+    while True:
+        try:
+            next(steps)
+        except StopIteration as e:
+            return e.value
+
+
+def generate(eng: Engine, prompt_ids: list[int], max_new_tokens: int, **kw) -> GenResult:
+    """`generate_steps` from beginning to end."""
+    return run_to_end(generate_steps(eng, prompt_ids, max_new_tokens, **kw))
+
+
+def generate_steps(eng: Engine, prompt_ids: list[int], max_new_tokens: int, *, prefill_chunk: int = 512,
+                   topk: int = 8, stop_on_eos: bool = False, record_routes: bool = True, kv: list | None = None,
+                   keep_kv: bool = False, sampling=None):
+    """Generator: yields the list of new tokens after every pass and returns the GenResult. To end early, stop asking and `close()` it:
+    between two passes `kv` holds every yielded token but the last, and nothing is running.
+    Picks the most likely token, or what `sampling` (runtime/mlx/sampling.py) draws. topk=0: do not record the best logits.
+    To continue a conversation, pass the previous result's `kv` (from keep_kv=True) and only
     the NEW tokens; the last generated token was never fed to the model, so it is the first of them. `kv` is
     updated in place. The route hook (if any) is always removed again, even on exceptions or a
     MemWatch interrupt, so engines can be reused across requests without accumulating wrappers."""
@@ -252,7 +278,7 @@ def generate(eng: Engine, prompt_ids: list[int], max_new_tokens: int, *, prefill
     if eng.budget is not None:
         eng.budget.tick(where="request")       # before a new prompt: nothing running
     try:
-        return _generate(eng, rec, prompt_ids, max_new_tokens, prefill_chunk, topk, stop_on_eos, kv, keep_kv)
+        return (yield from _generate(eng, rec, prompt_ids, max_new_tokens, prefill_chunk, topk, stop_on_eos, kv, keep_kv, sampling))
     finally:
         if eng.runtime is not None:
             mx.synchronize()            # no kernel may still read a slot before pins are dropped
@@ -263,26 +289,29 @@ def generate(eng: Engine, prompt_ids: list[int], max_new_tokens: int, *, prefill
             rec.uninstall()
 
 
-def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk, stop_on_eos, kv=None, keep_kv=False) -> GenResult:
+def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk, stop_on_eos, kv=None, keep_kv=False, sampling=None):
     lm = eng.lm
     from runtime.mlx.kv import kv_nbytes, make_kv
 
     cache = make_kv(lm, eng.kv) if kv is None else kv
     start = int(cache[0].offset)        # tokens already in the conversation
-    eos = set(eng.spec.config.get("eos_token_id") or [])
-    eos = eos if isinstance(eos, set) else {eos}
+    eos = eos_ids(eng)
 
     toks, tk_ids, tk_vals, steps, t_ns = [], [], [], [], []
 
-    def emit(logits):
+    def emit(logits, position):
+        """The token at `position`, counted from the start of the conversation."""
         lv = logits.astype(mx.float32)
+        if not topk:
+            toks.append(int(mx.argmax(lv).item()) if sampling is None else sampling.pick(lv, position))
+            return toks[-1]
         part = mx.argpartition(-lv, kth=topk - 1)[:topk]
         vals = lv[part]
         order = mx.argsort(-vals)
         ids, vals = part[order], vals[order]
         nxt = mx.argmax(lv)
         mx.eval(nxt, ids, vals)
-        toks.append(int(nxt.item()))
+        toks.append(int(nxt.item()) if sampling is None else sampling.pick(lv, position))
         tk_ids.append(np.array(ids))
         tk_vals.append(np.array(vals))
         return toks[-1]
@@ -306,11 +335,12 @@ def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk,
         if rec:
             rec.flush("prefill", start + s)
         n_chunks += 1
-    tok = emit(logits)
+    pos = start + len(prompt_ids)
+    tok = emit(logits, pos)
     ttft = time.perf_counter() - t0
     hit_eos = tok in eos
+    yield [tok]
 
-    pos = start + len(prompt_ids)
     for _ in range(max_new_tokens - 1):
         if stop_on_eos and hit_eos:
             break
@@ -327,17 +357,18 @@ def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk,
                 mx.eval(logits)
         if rec:
             rec.flush("decode", pos)
-        tok = emit(logits)
+        tok = emit(logits, pos + 1)
         if eng.budget is not None:
             eng.budget.tick(cache, where="decode")     # the token is evaluated: a safe point for a resize
         steps.append(time.perf_counter() - ts)
         t_ns.append(time.perf_counter_ns())
         hit_eos = hit_eos or tok in eos
         pos += 1
+        yield [tok]
 
     routes = {ph: rec.stacked(ph) for ph in ("prefill", "decode")} if rec else {}
     kv_bytes = kv_nbytes(cache)
-    return GenResult(prompt_ids=list(prompt_ids), tokens=toks, topk_ids=np.stack(tk_ids), topk_logits=np.stack(tk_vals),
+    return GenResult(prompt_ids=list(prompt_ids), tokens=toks, topk_ids=_rows(tk_ids), topk_logits=_rows(tk_vals),
                      routes=routes, ttft_s=ttft, decode_step_s=steps, prefill_chunks=n_chunks, hit_eos=hit_eos,
                      kv_bytes=kv_bytes, decode_t_ns=t_ns, kv=cache if keep_kv else None)
 

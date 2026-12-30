@@ -4,7 +4,9 @@
 
 For each drafter: cost_ms[T], the median ms of a pass over T tokens (measured lengths, linear in between; T = 1 from the drafter's own one-token
 passes if there are enough, else from the plain arm), the ms of one draft, and a, b of p_true = a * p_own ** b, fitted by maximum likelihood on the
-drafted tokens whose predecessors were all right (the only ones whose own probability was tested)."""
+drafted tokens whose predecessors were all right (the only ones whose own probability was tested).
+
+`"pays": false` in the file is written by hand after the held-out comparison: the chat then does not draft in that setup."""
 
 from __future__ import annotations
 
@@ -44,9 +46,9 @@ def main() -> None:
             arm = parse(r["arm"])
             kind = stop_key(arm, a.budget_gb)
             if "spec" not in r:
-                plain[arm["pf"], arm["w"], arm["g"]].append(r["tpot_mean_ms"])
+                plain[arm["pf"], arm["w"], arm["g"], arm["t"]].append(r["tpot_mean_ms"])
                 continue
-            same[kind] = arm["pf"], arm["w"], arm["g"]
+            same[kind] = arm["pf"], arm["w"], arm["g"], arm["t"]
             uses.add(f)
             for k, n, p, d_ns, v_ns, _ in r["spec"]["log"]:
                 cost[kind][k + 1].append(v_ns / 1e6)

@@ -262,3 +262,27 @@ def kv_scalars(lm, caches: list) -> int:
     """How many key and value numbers the caches represent."""
     return sum(2 * c.state[0].shape[1] * c.state[0].shape[2] * l.self_attn.head_dim
                for l, c in zip(lm.model.layers, caches) if c.state[0] is not None)
+
+
+def checkpoint(caches: list) -> list:
+    """What `restore` needs to take back everything fed after this point, however far it got in each layer. For the full-attention layers
+    that is only the length, because entries beyond it are overwritten; holding on to their arrays would double the memory of a long context.
+    The sliding-window layers (~37 MB together) overwrite their oldest entries, so their arrays are kept."""
+    out = []
+    for c in caches:
+        if type(c) not in (KVCache, RotatingKVCache):
+            raise ValueError("only uncompressed attention caches can be taken back")
+        keep = c.keys is not None and type(c) is RotatingKVCache
+        out.append((c.keys is None, c.keys[:] if keep else None, c.values[:] if keep else None, c.offset, getattr(c, "_idx", None)))
+    return out
+
+
+def restore(caches: list, saved: list) -> None:
+    for c, (empty, keys, values, offset, idx) in zip(caches, saved):
+        if empty:
+            c.keys = c.values = None
+        elif keys is not None:
+            c.keys, c.values = keys, values
+        c.offset = offset
+        if idx is not None:
+            c._idx = idx

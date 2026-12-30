@@ -18,8 +18,8 @@ import numpy as np
 
 from common.memwatch import MemWatch
 from common.sysinfo import on_ac_power, run_manifest
+from runtime.mlx.profiles import LOOKAHEAD_MAPS
 
-LOOKAHEAD_MAPS = Path(__file__).resolve().parents[2] / "runs/lookahead_maps.npz"       # written by prefetch.lookahead_eval
 MAP_BYTES = 47 * 256 * 2048 * 2
 
 
