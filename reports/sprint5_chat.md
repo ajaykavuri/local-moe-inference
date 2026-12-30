@@ -4,6 +4,8 @@ Sprint 5, S5.1 and S5.2 · Apple M4 Pro, 24 GB, macOS 27.0.1, MLX 0.32.5, plugge
 
 **`python -m chat` answers at the engine's full speed: 31 ms per token with the 8.3 GB expert cache, 56 ms with the 3.3 GB one, and the first word after 0.4 or 0.6 s. The conversation layer costs nothing measurable, and memory does not grow.**
 
+The user tried the chat on 2026-12-29 and confirmed that it works for them.
+
 ## Speed
 
 One conversation of 20 invented messages, at most 200 tokens per answer, about 3,900 tokens in total. It ran through the chat and, fed the same tokens, through the engine alone; two rounds each in alternating order. Both gave the same tokens every time.
