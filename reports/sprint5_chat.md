@@ -58,5 +58,6 @@ All suites were run on 2026-12-29 on the final chat code (commit `8785835`); eve
 ## Limits
 
 - On battery the GPU gates are off, and with drawn tokens drafting is off too. Neither was measured there.
+- An answer has no length limit of its own (the first version stopped at 8,192 tokens, thinking included): Flint can think until the conversation is full.
 - Conversations end at 32,768 tokens, the longest length tested. Speed at that length was not measured in the chat.
 - Between large and small there is nothing, because the stopping rules and look-ahead cut-offs exist only for these two sizes.

@@ -89,7 +89,7 @@ def quiet_keys():
         termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
 
-def answer(session, text: str, screen: Screen, max_new: int) -> None:
+def answer(session, text: str, screen: Screen, max_new: int | None) -> None:
     """One message. Ctrl-C asks the session to stop instead of breaking into the engine's work."""
     old = signal.signal(signal.SIGINT, lambda *_: session.stop())
     try:
@@ -105,7 +105,7 @@ def answer(session, text: str, screen: Screen, max_new: int) -> None:
         signal.signal(signal.SIGINT, old)
 
 
-def talk(session, read, screen: Screen, *, max_new: int = 8192, status=lambda: "") -> None:
+def talk(session, read, screen: Screen, *, max_new: int | None = None, status=lambda: "") -> None:
     """Reads messages and commands until /exit or the end of the input. `read` returns a line, or raises EOFError or KeyboardInterrupt."""
     while True:
         try:
@@ -168,7 +168,7 @@ def main(argv=None) -> int:
     ap.add_argument("--greedy", action="store_true", help="always the most likely word: same answer every time")
     ap.add_argument("--seed", type=int, help="repeat an earlier run's random choices")
     ap.add_argument("--no-drafting", action="store_true", help="do not use the small draft model")
-    ap.add_argument("--max-new", type=int, default=8192, help="longest answer in tokens, thinking included")
+    ap.add_argument("--max-new", type=int, help="longest answer in tokens, thinking included (default: no limit, until the conversation is full)")
     a = ap.parse_args(argv)
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         print("The chat needs a terminal.", file=sys.stderr)

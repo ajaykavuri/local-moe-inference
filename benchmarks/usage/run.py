@@ -21,7 +21,7 @@ from common.memwatch import MemWatch
 from common.sysinfo import on_ac_power, run_manifest
 
 
-def converse(session, turns: list[str], *, max_new: int):
+def converse(session, turns: list[str], *, max_new: int | None = None):
     """One conversation. Yields a record per answer."""
     from chat.session import ContextFull, Done, Text
 
@@ -85,7 +85,7 @@ def main() -> None:
     ap.add_argument("--suite", default=str(OUT / "suite.jsonl"))
     ap.add_argument("--out", required=True)
     ap.add_argument("--memory", choices=("large", "small"), default="large")
-    ap.add_argument("--max-new", type=int, default=8192, help="per answer, thinking included")
+    ap.add_argument("--max-new", type=int, help="per answer, thinking included (default: no limit)")
     ap.add_argument("--max-context", type=int, default=32_768)
     ap.add_argument("--greedy", action="store_true")
     ap.add_argument("--seed", type=int, default=0)

@@ -45,7 +45,7 @@ class Notice:
 @dataclass(frozen=True)
 class Done:
     """reason: "end" (the model finished), "stopped" (by `stop`; what was said stays in the conversation), "cancelled" (stopped before the
-    first word; the message was taken back), "length" (`max_new` reached) or "context" (the conversation is full)."""
+    first word; the message was taken back), "length" (`max_new` reached; there is no such limit by default) or "context" (the conversation is full)."""
 
     reason: str
     stats: dict = field(default_factory=dict)
@@ -99,9 +99,10 @@ class ChatSession:
     def stop(self) -> None:
         self._stop.set()
 
-    def send(self, text: str, *, max_new: int = 8192):
-        """Generator of events. If it is closed early, the answer counts as stopped. On an error the message is taken back, and the
-        conversation can go on from before it."""
+    def send(self, text: str, *, max_new: int | None = None):
+        """Generator of events. The model may think and answer until the conversation is full, unless `max_new` sets a limit in tokens.
+        If the generator is closed early, the answer counts as stopped. On an error the message is taken back, and the conversation can
+        go on from before it."""
         self._stop.clear()
         ids = self._carry + self.render(text)
         room = self.max_context - len(self.ids) - len(ids)
@@ -111,7 +112,7 @@ class ChatSession:
         self.engine.before_turn(self.sampling.temperature > 0)
         saved, out, words, notice = checkpoint(self.kv), [], _Words(self), self.engine.check_memory()
         t0, first = time.perf_counter(), None
-        steps = self.engine.steps(ids, self.kv, min(max_new, room), None if self.sampling.temperature == 0 else self.sampling, self._stop.is_set)
+        steps = self.engine.steps(ids, self.kv, room if max_new is None else min(max_new, room), None if self.sampling.temperature == 0 else self.sampling, self._stop.is_set)
         reason = None
         try:
             if notice:

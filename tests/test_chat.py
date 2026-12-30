@@ -258,7 +258,7 @@ def test_limits_reset_and_seeds(chat):
     s = chat(max_context=40, sampling=DRAWN)
     first = play(s, [TURNS[0]], max_new=8)[0][1]
     assert s.context == 7 + 8
-    assert list(s.send(TURNS[1], max_new=1000))[-1].reason == "context" and s.context == 40
+    assert list(s.send(TURNS[1]))[-1].reason == "context" and s.context == 40       # no limit but the conversation's
     with pytest.raises(ContextFull):
         next(s.send("w50"))
     s.reset()
