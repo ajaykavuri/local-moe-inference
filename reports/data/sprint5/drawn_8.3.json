@@ -1,0 +1,120 @@
+{
+ "sessions": [
+  {
+   "file": "runs/s5_drawn_8.3_1.jsonl",
+   "git": {
+    "sha": "309def2cf1f998836f55975d8f1ddf41a1fd44ee",
+    "dirty": true,
+    "diff_sha256": "f058cad2bd6c3431"
+   },
+   "args": {
+    "config": "configs/flint.yaml",
+    "split": "test",
+    "arms": [
+     "plain:pf=look,w=1,g=3,t=1",
+     "dflash:k=7,stop=1,pf=look,w=1,g=3,t=1"
+    ],
+    "rounds": 2,
+    "prompts": 20,
+    "budget_gb": 8.3,
+    "max_new": 64,
+    "drafter_bits": 8,
+    "out": "runs/s5_drawn_8.3_1.jsonl"
+   },
+   "drafter_bytes": {
+    "dflash": 427825664
+   }
+  },
+  {
+   "file": "runs/s5_drawn_8.3_2.jsonl",
+   "git": {
+    "sha": "309def2cf1f998836f55975d8f1ddf41a1fd44ee",
+    "dirty": true,
+    "diff_sha256": "f058cad2bd6c3431"
+   },
+   "args": {
+    "config": "configs/flint.yaml",
+    "split": "test",
+    "arms": [
+     "plain:pf=look,w=1,g=3,t=1",
+     "dflash:k=7,stop=1,pf=look,w=1,g=3,t=1"
+    ],
+    "rounds": 2,
+    "prompts": 20,
+    "budget_gb": 8.3,
+    "max_new": 64,
+    "drafter_bits": 8,
+    "out": "runs/s5_drawn_8.3_2.jsonl"
+   },
+   "drafter_bytes": {
+    "dflash": 427825664
+   }
+  }
+ ],
+ "gate": 0.15,
+ "arms": {
+  "plain:pf=look,w=1,g=3,t=1": {
+   "runs": 80,
+   "swap_flagged": 1,
+   "slots": 5982,
+   "tpot_mean_ms": 38.52507206027972,
+   "tpot_p50_ms": 37.04820800339803,
+   "tpot_p95_ms": 53.72261279844678,
+   "stall_ms": 14.208450255575649,
+   "ssd_mb_per_token": 106.46502940084389,
+   "peak_footprint_gb": 11.900168176
+  },
+  "dflash:k=7,stop=1,pf=look,w=1,g=3,t=1": {
+   "runs": 80,
+   "swap_flagged": 0,
+   "slots": 5620,
+   "tpot_mean_ms": 35.36217185813492,
+   "tpot_p50_ms": 31.649294187499997,
+   "tpot_p95_ms": 58.889929774999985,
+   "stall_ms": 14.136687157539683,
+   "ssd_mb_per_token": 106.44193279999999,
+   "peak_footprint_gb": 11.473347872,
+   "tokens_per_pass": 2.6359832635983262,
+   "drafted_per_pass": 2.0271966527196654,
+   "accepted_share": 0.8070175438596491,
+   "draft_ms_per_token": 2.4171729577380954,
+   "projected_ms": 32.944998900396826,
+   "reference": {
+    "arm": "plain:pf=look,w=1,g=3,t=1",
+    "measured": [
+     -0.0814615357406191,
+     [
+      -0.12730309973417958,
+      -0.02661757630543701
+     ]
+    ],
+    "projected": [
+     -0.1442758043695005,
+     [
+      -0.1868374017423436,
+      -0.09267626246439088
+     ]
+    ],
+    "go": false
+   },
+   "same_engine": {
+    "arm": "plain:pf=look,w=1,g=3,t=1",
+    "measured": [
+     -0.0814615357406191,
+     [
+      -0.12730309973417958,
+      -0.02661757630543701
+     ]
+    ],
+    "projected": [
+     -0.1442758043695005,
+     [
+      -0.1868374017423436,
+      -0.09267626246439088
+     ]
+    ],
+    "go": false
+   }
+  }
+ }
+}

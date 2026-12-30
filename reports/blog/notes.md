@@ -69,6 +69,12 @@ Raw material, not a draft. All numbers: MacBook Pro M4 Pro, 24 GB, `flint-mixed-
   - Relies on an undocumented Metal feature
   - **Credit: the spinning gate is from nanoattention (github.com/justrach/nanoattention), once per token there; the memory part is MLX's fence**
 
+- **The chat** (`python -m chat`)
+  - 31 ms per token at 8.3 GB, 56 at 3.3 GB; first word after 0.4 / 0.6 s; the chat layer itself costs nothing measurable
+  - Real chats draw tokens at random instead of taking the likeliest; then drafting helps less: −8% at 8.3 GB, nothing at 3.3 GB
+  - Trick: the random number belongs to the position in the text, so the text is the same with and without drafting
+  - Trap: Flint can end its turn by writing the start of *your* next message; feed that and it appears twice
+
 ## What didn't work
 - **A crystal ball for the cache** (evict what the drafts say is not needed soon)
   - Found in RAM: 50% with what the engine uses, 56% best without drafts, 57.5% with drafts, 75% perfect
@@ -129,4 +135,4 @@ Raw material, not a draft. All numbers: MacBook Pro M4 Pro, 24 GB, `flint-mixed-
 - Neural Engine: Mirror Speculative Decoding 2510.13161, NPUMoE 2604.18788, Orion 2603.06728
 
 ## Where the details are
-- `reports/gpu_handoff.md`, `gpu_idle_slowdown.md`, `sprint3_predictors.md`, `sprint4_drafting.md`, `sprint4_eviction.md`, `sprint4_draft_experts.md`, `sprint4_ane_draft.md`, `gpu_lockup.md`, `sprint3_kv.md`
+- `reports/sprint5_chat.md`, `gpu_handoff.md`, `gpu_idle_slowdown.md`, `sprint3_predictors.md`, `sprint4_drafting.md`, `sprint4_eviction.md`, `sprint4_draft_experts.md`, `sprint4_ane_draft.md`, `gpu_lockup.md`, `sprint3_kv.md`
