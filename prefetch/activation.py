@@ -85,10 +85,13 @@ class EnginePredictor:
         return sum(m.nbytes for m in self.maps) + sum(o.nbytes for o in self.offset) + self.bias.nbytes
 
     def logits(self, target: int, x):
-        """Lazy GPU array [E] for MoE layer position `target`, from the router input x [..., d] of the MoE layer before it."""
+        """Lazy GPU array [E] for MoE layer position `target`, from the router input x [..., d] of the MoE layer before it; [T, E] for T > 1 tokens."""
         import mlx.core as mx
 
-        return (self.maps[target] @ x.reshape(-1, x.shape[-1])[-1].astype(mx.bfloat16)).astype(mx.float32) + self.offset[target]
+        x = x.reshape(-1, x.shape[-1]).astype(mx.bfloat16)
+        if len(x) > 1:
+            return (x @ self.maps[target].T).astype(mx.float32) + self.offset[target]
+        return (self.maps[target] @ x[0]).astype(mx.float32) + self.offset[target]
 
     def score(self, target: int, logits: np.ndarray) -> np.ndarray:
         return sigmoid(logits) + self.bias[target]
@@ -97,6 +100,68 @@ class EnginePredictor:
     def top(scores: np.ndarray, m: int) -> np.ndarray:
         c = np.argpartition(-scores, m - 1)[:m]
         return c[np.argsort(-scores[c], kind="stable")]
+
+    def reset_session(self) -> None:
+        pass
+
+
+class LookaheadPredictor:
+    """P6 for the next `len(cuts)` MoE layers at once, with calibrated confidence (prefetch.lookahead_eval).
+
+    For source layer position s the maps of targets s+1, s+2, ... (past the last layer: the next token's first layers) are stacked, so the
+    prediction stays one matrix product on the GPU, evaluated with the router. BF16 maps: 48 MB per horizon."""
+
+    from_activations = True
+
+    def __init__(self, maps_bf16, offset, bias, calibration, *, cuts, m: int, top_k: int):
+        """maps_bf16 [H, L, E, d] bits, offset [H, L, E], bias [L, E], calibration [H, L, 2]: by horizon - 1 and TARGET layer position.
+        cuts: least probability of being needed, per horizon; at most m candidates per layer."""
+        import mlx.core as mx
+
+        self.cuts, self.m, self.k = tuple(cuts), m, top_k
+        H, (L, E) = len(self.cuts), np.shape(bias)
+        if not 1 <= H <= min(L - 1, len(maps_bf16)):
+            raise ValueError("one cutoff per horizon, at least one, at most as many as there are maps and other layers")
+        self.H = H
+        self.targets = [[(s + h) % L for h in range(1, H + 1)] for s in range(L)]
+        hs = np.arange(H)
+        self.maps = [mx.array(np.concatenate([maps_bf16[h, t[h]] for h in hs])).view(mx.bfloat16) for t in self.targets]
+        self.offset = [mx.array(np.concatenate([offset[h, t[h]] for h in hs]).astype(np.float32)) for t in self.targets]
+        self.bias = np.stack([np.stack([bias[x] for x in t]) for t in self.targets]).astype(np.float32)               # [L source, H, E]
+        self.cal = np.stack([np.stack([calibration[h, t[h]] for h in hs]) for t in self.targets]).astype(np.float32)  # [L source, H, 2]
+        mx.eval(self.maps, self.offset)
+
+    @classmethod
+    def load(cls, path, **kw) -> "LookaheadPredictor":
+        H = len(kw["cuts"])
+        with np.load(path) as z:
+            return cls(z["maps_bf16"][:H], z["offset"][:H], z["bias"], z["calibration"][:H], **kw)
+
+    @property
+    def nbytes(self) -> int:
+        return sum(m.nbytes for m in self.maps) + sum(o.nbytes for o in self.offset) + self.bias.nbytes
+
+    def logits(self, source: int, x):
+        """Lazy GPU array [H * E] from the router input x [..., d] of MoE layer position `source`; [T, H * E] for T > 1 tokens."""
+        import mlx.core as mx
+
+        x = x.reshape(-1, x.shape[-1]).astype(mx.bfloat16)
+        if len(x) > 1:
+            return (x @ self.maps[source].T).astype(mx.float32) + self.offset[source]
+        return (self.maps[source] @ x[0]).astype(mx.float32) + self.offset[source]
+
+    def candidates(self, source: int, logits: np.ndarray) -> list[tuple[int, list[tuple[int, float]]]]:
+        """[(target layer position, [(expert, probability), ...] best first)] for horizon 1, 2, ..."""
+        sc = sigmoid(logits.reshape(self.H, -1)) + self.bias[source]
+        n = max(self.m, self.k + 1)
+        top = np.argpartition(-sc, n - 1, axis=1)[:, :n]
+        v = np.take_along_axis(sc, top, 1)
+        o = np.argsort(-v, axis=1, kind="stable")
+        top, v = np.take_along_axis(top, o, 1), np.take_along_axis(v, o, 1)
+        c = self.cal[source]
+        p = sigmoid(c[:, :1] * (v - (v[:, self.k - 1 : self.k] + v[:, self.k : self.k + 1]) / 2) + c[:, 1:])
+        return [(t, [(e, q) for e, q in zip(top[h, : self.m].tolist(), p[h, : self.m].tolist()) if q >= self.cuts[h]])
+                for h, t in enumerate(self.targets[source])]
 
     def reset_session(self) -> None:
         pass

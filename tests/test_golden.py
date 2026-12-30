@@ -4,6 +4,7 @@
 """
 
 import json
+from functools import partial
 
 import numpy as np
 import pytest
@@ -99,6 +100,25 @@ CACHED = {
     # S3.3: reads submitted early from the activation predictor, on top of layer-major prefill
     "3gb-activation-prefetch-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="activation",
                                            prefill_order="layer", prefill_ahead_min_tokens=129),
+    # S4.3: speculative decoding; verified tokens must equal one-token decoding bit for bit. "copy" needs no extra model, so it runs anywhere
+    "3gb-speculative-copy-activation-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="activation",
+                                                   prefill_order="layer", prefill_ahead_min_tokens=129, draft="copy"),
+    "3gb-speculative-dflash-activation-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="activation",
+                                                     prefill_order="layer", prefill_ahead_min_tokens=129, draft="dflash"),
+    # reads for two layers ahead, two readers, sorted queue (off by default in the engine)
+    "3gb-look-ahead-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="look-ahead",
+                                  prefill_order="layer", prefill_ahead_min_tokens=129),
+    # S4.4: the draft model on the fastest engine of Sprint 4 (look-ahead prefetch, three cheaper waits), drafting while the next reads run
+    "3gb-speculative-dflash-look-ahead-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="look-ahead",
+                                                     prefill_order="layer", prefill_ahead_min_tokens=129, draft="dflash", head_start=True,
+                                                     decode=dict(warm_queue=True, decode_buffer_mb=1 << 20, decode_switch_us=20)),
+    # S4.4: Flint drafts with its cached experts inside the SSD waits; without prefetch, where the waits are long
+    "3gb-speculative-stall-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch=None,
+                                         prefill_order="layer", prefill_ahead_min_tokens=129, draft="stall"),
+    # Sprint 4: rolling speculation with every decode-loop option on; at this size guesses are both right and wrong within a token
+    "3gb-rolling-speculation-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="activation",
+                                           prefill_order="layer", prefill_ahead_min_tokens=129,
+                                           decode=dict(speculate="always", warm_queue=True, decode_buffer_mb=1 << 20, decode_switch_us=20)),
     # S3.5: the adaptive budget, driven by a scripted memory reading so that the cache grows and shrinks every few tokens whatever
     # the machine's real state is (resizes happen between decode steps and before prompts)
     "adaptive-scripted-resizes-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch=None,
@@ -128,6 +148,14 @@ def cached_engine(request, real_spec, real_manifest):
         if not ACTIVATION_MAPS.exists():
             pytest.skip("predictor not trained (python -m traces.router_inputs, then python -m prefetch.activation_eval)")
         kw["predictor"] = EnginePredictor.load(ACTIVATION_MAPS)
+    elif c["prefetch"] == "look-ahead":
+        from benchmarks.latency.lookahead_ab import LOOKAHEAD_MAPS
+        from prefetch.activation import LookaheadPredictor
+
+        if not LOOKAHEAD_MAPS.exists():
+            pytest.skip("maps not trained (python -m traces.router_inputs, then python -m prefetch.lookahead_eval)")
+        kw["lookahead"] = LookaheadPredictor.load(LOOKAHEAD_MAPS, cuts=(0.4, 0.6), m=6, top_k=real_spec.top_k)
+        kw["lookahead_readers"] = 2
     elif c["prefetch"]:
         kw["predictor"], _ = trained_predictor(CONFIG, c["prefetch"], real_spec)
     kw["prefill_order"] = c.get("prefill_order", "chunk")     # the Sprint 2 configurations keep covering the chunk order
@@ -138,14 +166,33 @@ def cached_engine(request, real_spec, real_manifest):
     cfg = CacheConfig(int(c["budget_gb"] * 1e9 // nb), 256, policy=c["policy"], phase_mode=c["phase_mode"],
                       prefetch_slots=16 if c["prefetch"] else 0)
     # nocache: reading through the OS file cache grows it by GBs next to a wired multi-GB pool (H2.1 saw swap grow here)
-    eng = build_engine(real_spec, "cached", real_manifest, nocache=True, cache_cfg=cfg, prefetch_m=8, wait_mode="warm", **kw)
+    eng = build_engine(real_spec, "cached", real_manifest, nocache=True, cache_cfg=cfg, prefetch_m=8, wait_mode="warm", **kw, **c.get("decode", {}))
     if c.get("scripted_budget"):
         from runtime.mlx.budget import BudgetConfig, BudgetManager
 
         eng.budget = BudgetManager(eng, BudgetConfig(min_bytes=int(1.0e9), max_bytes=int(4.0e9), grow_after_s=0, cooldown_s=0),
                                    probe=_ScriptedMemory(), clock=_ScriptedMemory.clock)
-    eng.golden_cfg = c
+    eng.golden_cfg, eng.drafter = c, None
+    if c.get("draft") == "copy":
+        from runtime.mlx.speculative import CopyDrafter
+
+        eng.drafter = CopyDrafter()
+    elif c.get("draft") == "stall":
+        from runtime.mlx.speculative import StallDrafter
+
+        eng.drafter = StallDrafter(eng)
+    elif c.get("draft") == "dflash":
+        from benchmarks.latency.spec_ab import dflash_path
+        from runtime.mlx.speculative import DFlashDrafter
+
+        try:
+            eng.drafter = DFlashDrafter(eng.lm, dflash_path())
+        except FileNotFoundError:                       # huggingface_hub's LocalEntryNotFoundError is one
+            close_engine(eng)
+            pytest.skip("draft model not downloaded (incoai/Flint-DFlash2)")
     yield eng
+    if eng.drafter is not None:
+        eng.drafter.close()
     close_engine(eng)
 
 
@@ -171,13 +218,26 @@ def test_cached_matches_golden(cached_engine, meta, rid):
     c = cached_engine.golden_cfg
     limit = int((max(c["budget_gb"], 4.0 if c.get("scripted_budget") else 0) * 1e9 + 300 * 1.4e6) + 4 * 2**30)
     g = load_golden(GDIR / f"{rid}.npz")
+    if c.get("draft"):
+        from runtime.mlx.speculative import generate_speculative
+
+        limit += 2**30                                  # the draft model
+        run = partial(generate_speculative, drafter=cached_engine.drafter, k=7, head_start=c.get("head_start", False))
+    else:
+        run = generate
     with MemWatch(max_footprint=limit, max_swap_growth=2**30) as w:
-        out = generate(cached_engine, g["prompt_ids"].tolist(), meta["max_new_tokens"],
-                       prefill_chunk=meta["prefill_chunk"], topk=meta["topk_logits"])
+        out = run(cached_engine, g["prompt_ids"].tolist(), meta["max_new_tokens"],
+                  prefill_chunk=meta["prefill_chunk"], topk=meta["topk_logits"])
     errs = compare(g, result_to_arrays(out))
     assert not errs, errs
     rt = cached_engine.runtime
     assert not rt.cache.pins and not rt.pending
+    if c.get("draft") == "dflash":
+        assert out.spec.accepted > 0
+    if c.get("draft") == "stall":
+        assert cached_engine.drafter.pieces > 0
+    if "speculate" in c.get("decode", {}):
+        assert 0 < rt.stats.spec_hits < rt.stats.spec_layers
     if c.get("scripted_budget"):
         assert rt.stats.resizes > 0
         assert 1.0e9 - rt.pool.expert_nbytes <= rt.cfg.capacity_slots * rt.pool.expert_nbytes <= 4.0e9

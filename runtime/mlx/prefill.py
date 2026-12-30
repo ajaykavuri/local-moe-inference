@@ -171,13 +171,14 @@ def busy_ns(results) -> int:
 
 
 class LayerMajorPrefill:
-    def __init__(self, rt, *, hot: np.ndarray | None = None, ahead_min_tokens: int = 129, max_queued: int = 2):
+    def __init__(self, rt, *, hot: np.ndarray | None = None, ahead_min_tokens: int = 129, max_queued: int = 0):
         """hot: [n_moe, E] popularity counts ordering the read-ahead (None: expert-number order).
         ahead_min_tokens: shorter prompts use too few experts per layer to read ahead blindly.
-        max_queued: chunks handed to the GPU ahead of the one it is working on. Each queued chunk holds its working
-        memory (attention over a long context, expert outputs); without a limit that piles up on long prompts."""
+        max_queued: chunks handed to the GPU ahead of the one it is working on. 0: wait for each chunk. With 2, prompts of 1,100-2,000
+        tokens locked up the GPU ("firmware-detected lockup", macOS 27.0.1, MLX 0.32.5), about once per 28 of them in a row; waiting
+        costs no measurable time (reports/gpu_lockup.md). It also limits the working memory that queued chunks hold."""
         self.rt = rt
-        self.stage = StageBuffers(rt.store, rt.pool.host, workers=rt.io.workers)
+        self.stage = StageBuffers(rt.store, rt.pool.host, workers=rt.io_workers)
         L, E = len(rt.moe), rt.E
         hot = np.zeros((L, E)) if hot is None else np.asarray(hot)
         if hot.shape != (L, E):
@@ -185,6 +186,9 @@ class LayerMajorPrefill:
         self.order = np.argsort(-hot, axis=1, kind="stable")
         self.ahead_min_tokens = ahead_min_tokens
         self.max_queued = max_queued
+        self.capture: tuple = ()        # layers whose outputs a drafter wants; `run` leaves them in `captured`, [1, n, d * layers],
+        self.captured = None            # for the last `capture_tokens` prompt tokens (the drafter's attention window)
+        self.capture_tokens = 2047
         self.lean = False       # one buffer instead of two: half the memory, no overlap of reads with compute, same outputs
 
     def reset(self) -> None:
@@ -192,6 +196,16 @@ class LayerMajorPrefill:
 
     def close(self) -> None:
         self.stage.close()
+
+    def _grab(self, got: dict, i: int, xs: list) -> None:
+        if i in self.capture:
+            parts, need = [], self.capture_tokens
+            for x in reversed(xs):
+                if need > 0:
+                    parts.append(x[:, -need:])
+                    need -= x.shape[1]
+            got[i] = mx.concatenate(parts[::-1], axis=1)
+            mx.async_eval(got[i])                   # a copy: the chunks themselves can be freed
 
     def run(self, lm, prompt_ids: list[int], kv: list, chunk: int, rec=None, start: int = 0,
             all_hidden: bool = False):
@@ -214,6 +228,7 @@ class LayerMajorPrefill:
         C, n_layers = len(xs), len(model.layers)
         routes: list[dict] = [{} for _ in xs]         # per chunk, for the recorder
         results = []
+        got = {}
         b, used = 0, None                             # buffer of the next MoE layer / buffer the GPU may still read
         if ahead:
             stage.begin(b, rt.moe[0], self.order[0])
@@ -234,6 +249,7 @@ class LayerMajorPrefill:
                 if c >= self.max_queued:
                     mx.eval(xs[c - self.max_queued])
             if pos is None:
+                self._grab(got, i, xs)
                 continue
 
             t0 = time.perf_counter_ns()
@@ -300,10 +316,12 @@ class LayerMajorPrefill:
                 mx.async_eval(xs[c])
                 if c >= self.max_queued and c - self.max_queued in todo:
                     mx.eval(xs[c - self.max_queued])
+            self._grab(got, i, xs)
             used, b = b, b if lean else 1 - b         # lean: free again after the next layer's router readback, just above
 
         h = [model.norm(x) for x in xs] if all_hidden else model.norm(xs[-1])
-        mx.eval(h, [c.state for c in kv])
+        self.captured = mx.concatenate([got[i] for i in self.capture], axis=-1) if self.capture else None
+        mx.eval(h, [c.state for c in kv], *([self.captured] if self.capture else []))
         if used is not None:
             stage.release(used)
         st.stage_busy_ns += busy_ns(results)

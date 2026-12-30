@@ -1,0 +1,46 @@
+{
+ "power_source": "Now drawing from 'AC Power'",
+ "args": {
+  "what": "cmd",
+  "name": "drafter gpu, 1 block per 100 ms",
+  "out": "runs/s4/energy/draft_gpu_paced.json",
+  "command": [
+   "<coremltools env>/bin/python",
+   "benchmarks/ane/measure.py",
+   "speed",
+   "--model",
+   "runs/s4/ane/dflash_w512_int8.mlpackage",
+   "--units",
+   "gpu",
+   "--seconds",
+   "20",
+   "--every-ms",
+   "100"
+  ]
+ },
+ "blocks": [
+  {
+   "name": "drafter gpu, 1 block per 100 ms",
+   "round": 0,
+   "windows": [
+    {
+     "start": 1798492776.0702012,
+     "end": 1798492796.0702012,
+     "tokens": 193,
+     "gpu_joules": null
+    }
+   ],
+   "result": {
+    "units": "gpu",
+    "load_s": 1.2,
+    "calls": 193,
+    "seconds": 20.0,
+    "every_ms": 100.0,
+    "from": 1798492775.89,
+    "to": 1798492795.98,
+    "ms_p50": 34.73,
+    "ms_p95": 40.71
+   }
+  }
+ ]
+}

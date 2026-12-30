@@ -10,7 +10,9 @@ Modes:
 
 from __future__ import annotations
 
+import sys
 import time
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 
 import mlx.core as mx
@@ -39,6 +41,9 @@ class Engine:
     kv: object | None = None           # KVConfig: how attention keys/values are stored (None = BF16, exact)
     budget: object | None = None       # BudgetManager (runtime/mlx/budget.py): adaptive expert-cache size
     prefiller: object | None = None    # LayerMajorPrefill when prefill_order == "layer"
+    rolling: object | None = None      # RollingDecode (runtime/mlx/branch.py): decode steps guess that experts are resident
+    decode_switch_us: float | None = None  # Python thread switch interval while decoding (None: Python's own, 5000 us)
+    decode_buffer_mb: int | None = None  # MLX command-buffer size limit while decoding (None: MLX's own, 50 MB on an M4 Pro)
 
 
 DEFAULT_MLX_CACHE_LIMIT = 512 * 2**20
@@ -50,7 +55,9 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
                  prefetch_m: int = 8, io_workers: int = 16, store=None, record_events: bool = False,
                  overlap: bool = True, prefetch_min_score: float = 0.0, wait_mode: str = "auto",
                  prefill_order: str | None = None, prefill_hot=None, prefill_ahead_min_tokens: int | None = None,
-                 kv=None, prefetch_early: bool | None = None) -> Engine:
+                 kv=None, prefetch_early: bool | None = None, lookahead=None, lookahead_readers: int = 2,
+                 speculate: str | None = None, warm_queue: bool = False, decode_buffer_mb: int | None = None,
+                 decode_switch_us: float | None = None) -> Engine:
     """mlx_cache_limit: cap on MLX's freed-buffer cache in offload modes. Slot tensors have a
     different size on nearly every call, so uncapped the allocator cache grows ~0.25 GB per MoE
     layer during prefill (measured: 8 GiB by layer 28 of one 512-token chunk); 512 MiB keeps a
@@ -58,11 +65,19 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
     prefill_order: "layer" (default in "cached" mode) = all chunks through each layer, with two whole-layer
     staging buffers (runtime/mlx/prefill.py), and prompts never change the decode cache, whatever
     cache_cfg.phase_mode says; "chunk" = each chunk through all layers. Same outputs.
-    kv: KVConfig or preset name (runtime/mlx/kv.py). Anything but None / "bf16" is lossy."""
+    kv: KVConfig or preset name (runtime/mlx/kv.py). Anything but None / "bf16" is lossy.
+    speculate: "predicted" or "always": run decode steps through runtime/mlx/branch.py. Cached mode only; same outputs.
+    warm_queue: see CacheRuntime.wait.
+    decode_buffer_mb: MLX commits a command buffer once the tensors it uses exceed 50 MB. It counts whole tensors, so every kernel that
+    reads the multi-GB expert pool forces a commit of its own. A large value lets decode steps batch them. Applies to decode only.
+    decode_switch_us: the read threads are Python threads: a queued read starts only when the main thread lets go of the GIL, which it
+    does at its next blocking call or after this interval."""
     from mlx_vlm.utils import load_model
 
     if mode not in MODES:
         raise ValueError(f"mode must be one of {MODES}")
+    if mode != "cached" and (speculate is not None or warm_queue):
+        raise ValueError("speculate and warm_queue need cached mode")
     if prefill_order is None:
         prefill_order = "layer" if mode == "cached" else "chunk"
     if prefill_order not in ("chunk", "layer") or (prefill_order == "layer" and mode != "cached"):
@@ -78,7 +93,8 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
     lm = model.language_model
     from runtime.mlx.kv import resolve
 
-    eng = Engine(spec=spec, lm=lm, mode=mode, kv=resolve(kv))
+    eng = Engine(spec=spec, lm=lm, mode=mode, kv=resolve(kv), decode_buffer_mb=decode_buffer_mb,
+                 decode_switch_us=decode_switch_us)
     eng.prev_wired_limit = prev_wired
     if mode != "resident":
         if manifest is None:
@@ -97,7 +113,12 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
             eng.runtime = CacheRuntime(spec, eng.store, cache_cfg, eng.phase, predictor=predictor,
                                        prefetch_m=prefetch_m, io_workers=io_workers, record_events=record_events,
                                        overlap=overlap, min_score=prefetch_min_score, wait_mode=wait_mode,
-                                       prefetch_early=prefetch_early)
+                                       prefetch_early=prefetch_early, lookahead=lookahead, lookahead_readers=lookahead_readers,
+                                       warm_queue=warm_queue)
+            if speculate is not None:
+                from runtime.mlx.branch import RollingDecode
+
+                eng.rolling = RollingDecode(eng.runtime, gate=speculate)
             if prefill_order == "layer":
                 from runtime.mlx.prefill import LayerMajorPrefill
 
@@ -164,7 +185,7 @@ def close_engine(eng: Engine) -> None:
         eng.runtime = None
     if eng.store is not None:
         eng.store.close()
-    eng.lm = None
+    eng.lm = eng.rolling = None
     eng.residency = None
     mx.clear_cache()
     if eng.prev_wired_limit is not None:
@@ -190,6 +211,19 @@ class GenResult:
     @property
     def tpot_s(self) -> float:
         return float(np.mean(self.decode_step_s)) if self.decode_step_s else float("nan")
+
+
+@contextmanager
+def _decode_settings(eng: Engine):
+    """The options that change a process- or thread-wide setting, for the duration of one decode step."""
+    old = sys.getswitchinterval()
+    try:
+        if eng.decode_switch_us is not None:
+            sys.setswitchinterval(eng.decode_switch_us * 1e-6)
+        with nullcontext() if eng.decode_buffer_mb is None else mx.config.scoped_update(MLX_MAX_MB_PER_BUFFER=eng.decode_buffer_mb):
+            yield
+    finally:
+        sys.setswitchinterval(old)
 
 
 def _logits_last(lm, h) -> mx.array:
@@ -274,9 +308,10 @@ def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk,
             break
         ts = time.perf_counter()
         eng.phase["phase"] = "decode"
-        h = lm.model(mx.array([[tok]]), cache=cache)
-        logits = _logits_last(lm, h)
-        mx.eval(logits)
+        with _decode_settings(eng):
+            h = lm.model(mx.array([[tok]]), cache=cache) if eng.rolling is None else eng.rolling.step(lm, tok, cache)
+            logits = _logits_last(lm, h)
+            mx.eval(logits)
         if rec:
             rec.flush("decode", pos)
         tok = emit(logits)
