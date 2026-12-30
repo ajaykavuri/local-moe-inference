@@ -1,0 +1,287 @@
+{
+ "sessions": [
+  {
+   "file": "runs/s5_test_8.3_1.jsonl",
+   "git": {
+    "sha": "b15ca2f8d5b0ea387a4ff95ffdaa4c70c7cc5a4b",
+    "dirty": true,
+    "diff_sha256": "254b39967b15fd37"
+   },
+   "args": {
+    "config": "configs/flint.yaml",
+    "split": "test",
+    "arms": [
+     "plain:pf=look,w=1",
+     "plain:pf=look,w=1,g=3",
+     "dflash:k=7,stop=1,h=1,pf=look,w=1",
+     "dflash:k=7,stop=1,pf=look,w=1,g=3",
+     "dflash:k=7,stop=1,h=1,pf=look,w=1,g=3"
+    ],
+    "rounds": 2,
+    "prompts": 20,
+    "budget_gb": 8.3,
+    "max_new": 64,
+    "drafter_bits": 8,
+    "out": "runs/s5_test_8.3_1.jsonl"
+   },
+   "drafter_bytes": {
+    "dflash": 427825664
+   }
+  },
+  {
+   "file": "runs/s5_test_8.3_2.jsonl",
+   "git": {
+    "sha": "b15ca2f8d5b0ea387a4ff95ffdaa4c70c7cc5a4b",
+    "dirty": true,
+    "diff_sha256": "254b39967b15fd37"
+   },
+   "args": {
+    "config": "configs/flint.yaml",
+    "split": "test",
+    "arms": [
+     "plain:pf=look,w=1",
+     "plain:pf=look,w=1,g=3",
+     "dflash:k=7,stop=1,h=1,pf=look,w=1",
+     "dflash:k=7,stop=1,pf=look,w=1,g=3",
+     "dflash:k=7,stop=1,h=1,pf=look,w=1,g=3"
+    ],
+    "rounds": 2,
+    "prompts": 20,
+    "budget_gb": 8.3,
+    "max_new": 64,
+    "drafter_bits": 8,
+    "out": "runs/s5_test_8.3_2.jsonl"
+   },
+   "drafter_bytes": {
+    "dflash": 427825664
+   }
+  },
+  {
+   "file": "runs/s5_test_8.3_3.jsonl",
+   "git": {
+    "sha": "b15ca2f8d5b0ea387a4ff95ffdaa4c70c7cc5a4b",
+    "dirty": true,
+    "diff_sha256": "254b39967b15fd37"
+   },
+   "args": {
+    "config": "configs/flint.yaml",
+    "split": "test",
+    "arms": [
+     "plain:pf=look,w=1",
+     "plain:pf=look,w=1,g=3",
+     "dflash:k=7,stop=1,h=1,pf=look,w=1",
+     "dflash:k=7,stop=1,pf=look,w=1,g=3",
+     "dflash:k=7,stop=1,h=1,pf=look,w=1,g=3"
+    ],
+    "rounds": 2,
+    "prompts": 20,
+    "budget_gb": 8.3,
+    "max_new": 64,
+    "drafter_bits": 8,
+    "out": "runs/s5_test_8.3_3.jsonl"
+   },
+   "drafter_bytes": {
+    "dflash": 427825664
+   }
+  }
+ ],
+ "gate": 0.15,
+ "arms": {
+  "plain:pf=look,w=1": {
+   "runs": 120,
+   "swap_flagged": 2,
+   "slots": 5982,
+   "tpot_mean_ms": 42.99161419457553,
+   "tpot_p50_ms": 41.81722900830209,
+   "tpot_p95_ms": 54.23858115100302,
+   "stall_ms": 9.308588279795536,
+   "ssd_mb_per_token": 99.46365396610166,
+   "peak_footprint_gb": 11.848050504
+  },
+  "plain:pf=look,w=1,g=3": {
+   "runs": 120,
+   "swap_flagged": 0,
+   "slots": 5982,
+   "tpot_mean_ms": 35.28361761343567,
+   "tpot_p50_ms": 34.08689599018544,
+   "tpot_p95_ms": 47.35153768269811,
+   "stall_ms": 12.984425306084656,
+   "ssd_mb_per_token": 98.17857137777777,
+   "peak_footprint_gb": 11.884603232,
+   "reference": {
+    "arm": "plain:pf=look,w=1",
+    "measured": [
+     -0.17938683306019843,
+     [
+      -0.19560626246293003,
+      -0.16201579367441565
+     ]
+    ],
+    "projected": [
+     -0.17938683306019843,
+     [
+      -0.19560626246293003,
+      -0.16201579367441565
+     ]
+    ],
+    "go": true
+   }
+  },
+  "dflash:k=7,stop=1,h=1,pf=look,w=1": {
+   "runs": 120,
+   "swap_flagged": 0,
+   "slots": 5620,
+   "tpot_mean_ms": 36.40662825343916,
+   "tpot_p50_ms": 30.169421875,
+   "tpot_p95_ms": 66.92493986666665,
+   "stall_ms": 10.162679720899472,
+   "ssd_mb_per_token": 105.1672576,
+   "peak_footprint_gb": 11.491501344,
+   "tokens_per_pass": 3.0,
+   "drafted_per_pass": 2.5047619047619047,
+   "accepted_share": 0.7984790874524715,
+   "draft_ms_per_token": 3.227565572883598,
+   "projected_ms": 33.18104964589948,
+   "reference": {
+    "arm": "plain:pf=look,w=1",
+    "measured": [
+     -0.15408338451224057,
+     [
+      -0.20363730384293713,
+      -0.09797403711264119
+     ]
+    ],
+    "projected": [
+     -0.22892781613453184,
+     [
+      -0.27045324026777184,
+      -0.18318467491516494
+     ]
+    ],
+    "go": true
+   },
+   "same_engine": {
+    "arm": "plain:pf=look,w=1",
+    "measured": [
+     -0.15408338451224057,
+     [
+      -0.20363730384293713,
+      -0.09797403711264119
+     ]
+    ],
+    "projected": [
+     -0.22892781613453184,
+     [
+      -0.27045324026777184,
+      -0.18318467491516494
+     ]
+    ],
+    "go": true
+   }
+  },
+  "dflash:k=7,stop=1,pf=look,w=1,g=3": {
+   "runs": 120,
+   "swap_flagged": 2,
+   "slots": 5620,
+   "tpot_mean_ms": 31.433597897228953,
+   "tpot_p50_ms": 27.947723875,
+   "tpot_p95_ms": 49.00179166666667,
+   "stall_ms": 12.702553327952652,
+   "ssd_mb_per_token": 99.23705491525423,
+   "peak_footprint_gb": 11.485635824,
+   "tokens_per_pass": 2.897116134060795,
+   "drafted_per_pass": 2.2424006235385816,
+   "accepted_share": 0.846020159888773,
+   "draft_ms_per_token": 2.157390047080979,
+   "projected_ms": 29.276207850147973,
+   "reference": {
+    "arm": "plain:pf=look,w=1",
+    "measured": [
+     -0.26801931944234914,
+     [
+      -0.3075405155526679,
+      -0.2245487154358787
+     ]
+    ],
+    "projected": [
+     -0.3187535378654097,
+     [
+      -0.35412183571368966,
+      -0.2803964312496804
+     ]
+    ],
+    "go": true
+   },
+   "same_engine": {
+    "arm": "plain:pf=look,w=1,g=3",
+    "measured": [
+     -0.10883142896619191,
+     [
+      -0.15785138370604793,
+      -0.05533568863946908
+     ]
+    ],
+    "projected": [
+     -0.17063341833278645,
+     [
+      -0.2134716330953574,
+      -0.12370552918664543
+     ]
+    ],
+    "go": true
+   }
+  },
+  "dflash:k=7,stop=1,h=1,pf=look,w=1,g=3": {
+   "runs": 120,
+   "swap_flagged": 0,
+   "slots": 5620,
+   "tpot_mean_ms": 31.436815173412697,
+   "tpot_p50_ms": 27.7368020625,
+   "tpot_p95_ms": 53.420267074999984,
+   "stall_ms": 12.33063570410053,
+   "ssd_mb_per_token": 99.24990293333333,
+   "peak_footprint_gb": 11.51553648,
+   "tokens_per_pass": 2.8767123287671232,
+   "drafted_per_pass": 2.223744292237443,
+   "accepted_share": 0.8439425051334702,
+   "draft_ms_per_token": 2.5925429107142857,
+   "projected_ms": 28.844272262698414,
+   "reference": {
+    "arm": "plain:pf=look,w=1",
+    "measured": [
+     -0.26831130862435026,
+     [
+      -0.30647550260006345,
+      -0.22769332344757434
+     ]
+    ],
+    "projected": [
+     -0.3286482296916845,
+     [
+      -0.36113474233449305,
+      -0.2950675749376873
+     ]
+    ],
+    "go": true
+   },
+   "same_engine": {
+    "arm": "plain:pf=look,w=1,g=3",
+    "measured": [
+     -0.10902517089285513,
+     [
+      -0.15537499065884497,
+      -0.059837185878542275
+     ]
+    ],
+    "projected": [
+     -0.18250241291259273,
+     [
+      -0.22027083436182754,
+      -0.14308950397303563
+     ]
+    ],
+    "go": true
+   }
+  }
+ }
+}

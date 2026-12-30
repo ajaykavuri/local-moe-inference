@@ -12,6 +12,7 @@ Arms: `<drafter>[:key=value,...]`, drafter plain (no drafting), dflash, copy, se
     m     predicted experts per token and layer (6)
     r     threads reading from the SSD while decoding (early: 16, look: 2)
     w     1: the three cheaper waits (warm_queue, decode_buffer_mb, decode_switch_us)
+    g     gates: layers queued on the GPU while it waits for the host inside a kernel (0: stop at every layer; 3)
     s     slots for predicted reads (default: 2 * m * (k + 1), at most 64)
     k     most tokens drafted per pass (7)
     us    stall only: microseconds one piece of a draft is given (160)
@@ -45,7 +46,7 @@ def parse(arm: str) -> dict:
     kind, _, rest = {"none": "plain", "early-6": "plain:pf=early"}.get(arm, arm).partition(":")
     given = {k: v if k == "pf" else float(v) if "." in v else int(v) for k, v in (x.split("=") for x in rest.split(",") if x)}
     pf = given.get("pf", "none")
-    o = {"kind": kind, "pf": pf, "k": 0 if kind == "plain" else 7, "m": 0 if pf == "none" else 6, "r": 2 if pf == "look" else 16, "w": 0, "h": 0, "stop": 0}
+    o = {"kind": kind, "pf": pf, "k": 0 if kind == "plain" else 7, "m": 0 if pf == "none" else 6, "r": 2 if pf == "look" else 16, "w": 0, "h": 0, "g": 0, "stop": 0}
     if kind not in ("plain", "dflash", "copy", "self", "stall") or pf not in ("none", "early", "look") or set(given) - set(o) - {"s", "us"} or (pf == "none" and "m" in given):
         raise ValueError(f"bad arm {arm!r}")
     o |= given
@@ -54,7 +55,7 @@ def parse(arm: str) -> dict:
 
 def stop_key(a: dict, budget_gb: float) -> str:
     """The cost of a pass depends on the engine around the drafter, so each combination has its own rule."""
-    return f"{a['kind']}|{budget_gb} GB|pf={a['pf']},w={a['w']}"
+    return f"{a['kind']}|{budget_gb} GB|pf={a['pf']},w={a['w']}" + (",g" if a["g"] else "")
 
 
 class Arms:
@@ -90,7 +91,7 @@ class Arms:
             key = ("sorted" if a["pf"] == "look" else "fifo", a["r"])
             if key not in self.ios:
                 self.ios[key] = (PriorityIOPool if a["pf"] == "look" else IOPool)(rt.store, rt.pool.host, workers=a["r"])
-        self.drafters = {}
+        self.drafters, self.gates = {}, {}
         for a in self.arms.values():
             if a["kind"] == "dflash" and "dflash" not in self.drafters:
                 self.drafters["dflash"] = DFlashDrafter(self.eng.lm, dflash_path(), bits=bits or None)
@@ -113,6 +114,7 @@ class Arms:
             rt.predictor.m = a["m"]
         rt.cache.prefetch_limit = a["s"]
         rt.warm_queue, self.eng.decode_buffer_mb, self.eng.decode_switch_us = (True, 1 << 20, 20) if a["w"] else (False, None, None)
+        self.eng.gates = self._gates(a["g"])
         if a["kind"] == "stall":
             self.drafters["stall"].piece_s = a.get("us", 160) * 1e-6
         extra = self.drafters[a["kind"]].nbytes if a["kind"] in self.drafters else 0
@@ -122,6 +124,15 @@ class Arms:
         if slots != rt.cfg.capacity_slots:
             rt.resize(slots)
         return slots
+
+    def _gates(self, lead: int):
+        if not lead:
+            return None
+        if lead not in self.gates:
+            from runtime.mlx.gated import GatedDecode
+
+            self.gates[lead] = GatedDecode(self.eng.runtime, lead=lead)
+        return self.gates[lead]
 
     def generate(self, arm: str, ids, max_new: int):
         from runtime.mlx.engine import generate
@@ -141,6 +152,7 @@ class Arms:
 
         rt = self.eng.runtime
         rt._drain()
+        self.gates.clear()
         rt.io, rt.look = self.ios.pop(("fifo", 16)), False
         for io in self.ios.values():
             io.close()

@@ -24,6 +24,8 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from runtime.mlx.branch import Front
+
 
 # ---------------------------------------------------------------------------------- exact block forward
 class RowLinear(nn.QuantizedLinear):
@@ -115,15 +117,25 @@ def _attend(attn, x, cache, mask_of, saved: list | None):
     return attn.o_proj(out.transpose(0, 2, 1, 3).reshape(B, T, -1))
 
 
-def _moe(m, x, on_route=None, layer: int = -1):
-    """SparseMoeBlock.__call__ with the native router called one token at a time: its (unquantized) matrix product also rounds differently for
-    several rows, in 0.2% of (token, layer) pairs; 0.04% end up with another router weight in the last bit."""
+def _route(m, x, on_route=None, layer: int = -1):
+    """The native router called one token at a time: its (unquantized) matrix product also rounds differently for several rows, in 0.2% of
+    (token, layer) pairs; 0.04% end up with another router weight in the last bit."""
     idx, w = zip(*(m.route(x[:, j : j + 1]) for j in range(x.shape[1])))
     idx, w = mx.concatenate(idx, axis=1), mx.concatenate(w, axis=1)
     if on_route is not None:
         on_route(layer, idx, w)
-    y = (m.switch_mlp(x, idx).astype(mx.float32) * w[..., None]).sum(axis=-2).astype(x.dtype)
+    return idx, w
+
+
+def _mix(m, x, routed, w):
+    y = (routed.astype(mx.float32) * w[..., None]).sum(axis=-2).astype(x.dtype)
     return y + m.shared_expert(x) if m.shared_expert is not None else y
+
+
+def _moe(m, x, on_route=None, layer: int = -1):
+    """SparseMoeBlock.__call__, exact for several rows."""
+    idx, w = _route(m, x, on_route, layer)
+    return _mix(m, x, m.switch_mlp(x, idx), w)
 
 
 def _attention(layer, x, cache, saved):
@@ -173,13 +185,42 @@ class HeadStart:
         return mx.concatenate(self.x, axis=1), self.rb.rest()
 
 
-def block_forward(lm, tokens, kv, capture=(), rb: Rollback | None = None, on_route=None, ahead=None):
+def block_forward(lm, tokens, kv, capture=(), rb: Rollback | None = None, on_route=None, ahead=None, gates=None):
     """Hidden states after the final norm, [1, T, d], of T tokens appended to `kv`, and the outputs of the layers in `capture`.
     on_route(layer, experts [1, T, k], weights) sees every routing decision. ahead: (state, n) from a HeadStart: these tokens have already been
-    through everything before the expert half of layer n."""
+    through everything before the expert half of layer n. gates: a GatedDecode to run the pass with; the caller checks `gates.failed()`."""
     model = lm.model
     x, n = (model.embed_tokens(mx.array([list(tokens)])), -1) if ahead is None else ahead
     sink = {}
+    if gates is not None:
+        rt = gates.rt
+
+        def front(i, x):
+            for i in range(i, len(model.layers)):
+                layer = model.layers[i]
+                if i > n:
+                    saved = [] if rb is not None else None
+                    x = _attention(layer, x, kv[i], saved)
+                    if rb is not None:
+                        rb.rows[i] = saved
+                h = layer.post_attention_layernorm(x)
+                if hasattr(layer.mlp, "switch_mlp"):
+                    idx, w = _route(layer.mlp, h, on_route, i)
+                    return Front(i, i, x, h, idx, w, rt.predict(i, h) if rt.prefetch_on and rt.from_x else None)
+                x = x + layer.mlp(h)
+                if i in capture:
+                    sink[i] = x
+            return x
+
+        def finish(f, slots):
+            m = model.layers[f.layer].mlp
+            x = f.h + _mix(m, f.x, rt.apply(m.switch_mlp, {r: rt.pool.tensor(r) for r in rt.pool.roles}, f.x, slots), f.weights)
+            if f.layer in capture:
+                sink[f.layer] = x
+            return x
+
+        x = gates.drive(front, finish, x, max(n, 0))
+        return model.norm(x), [sink[i] for i in capture]
     for i, layer in enumerate(model.layers):
         if i < n:
             continue
@@ -543,6 +584,8 @@ def generate_speculative(eng, prompt_ids, max_new_tokens: int, drafter: Drafter,
 
     if eng.prefiller is None or eng.kv != resolve(None):
         raise ValueError("speculative decoding needs layer-major prefill and uncompressed attention KV")
+    if eng.gates is not None and isinstance(drafter, StallDrafter):
+        raise ValueError("drafting inside the waits needs a GPU that is free during them: not with gates")
     lm, rt, st = eng.lm, eng.runtime, SpecStats()
     eos = eng.spec.config.get("eos_token_id") or []
     eos = set(eos if isinstance(eos, (list, tuple)) else [eos])
@@ -595,8 +638,16 @@ def generate_speculative(eng, prompt_ids, max_new_tokens: int, drafter: Drafter,
                 if ahead is not None:
                     x, rb = ahead.join(lm, d, kv)
                     ahead = (x, ahead.n)
-                h, cap = block_forward(lm, [toks[-1], *d], kv, drafter.capture, rb, rec._on_route if rec else None, ahead)
+                h, cap = block_forward(lm, [toks[-1], *d], kv, drafter.capture, rb, rec._on_route if rec else None, ahead, eng.gates)
                 nxt, ids, vals = emit(lm.lm_head(h.astype(mx.float32))[0])
+                if eng.gates is not None and eng.gates.failed():      # take the pass back and repeat it in the normal way
+                    if rb is None:
+                        eng.gates.undo(kv)
+                    else:
+                        rb.keep(0, T)
+                        rb = Rollback(kv)
+                    h, cap = block_forward(lm, [toks[-1], *d], kv, drafter.capture, rb, rec._on_route if rec else None)
+                    nxt, ids, vals = emit(lm.lm_head(h.astype(mx.float32))[0])
             n = 0
             while n < len(d) and d[n] == int(nxt[n]):
                 n += 1

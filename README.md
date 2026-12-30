@@ -35,17 +35,17 @@ python -m benchmarks.run --mode cached --budget-gb 3.3 --policy tinylfu --policy
     --phase-mode separate --packed --prefetch activation --prefetch-m 6 --out runs/fast.jsonl
 ```
 
-## Fastest configuration (Sprint 4)
+## Fastest configuration
 
-36 ms per token at an 8.3 GB expert cache and 57 ms at 3.3 GB: reads for the next two layers, three cheaper waits, and a small draft model whose drafts are computed
-while the SSD already works on the next token. Outputs stay bit-exact. All of it is off by default and is switched on from Python or from the
-benchmark (`reports/sprint4_drafting.md`):
+31 ms per token at an 8.3 GB expert cache and 57 ms at 3.3 GB: reads for the next two layers, three cheaper waits, a small draft model
+(`reports/sprint4_drafting.md`), and a GPU that waits for the experts inside a kernel instead of stopping at every layer
+(`reports/gpu_handoff.md`). Outputs stay bit-exact. All of it is off by default and is switched on from Python or from the benchmark:
 
 ```bash
 python -m prefetch.lookahead_eval         # after traces.router_inputs; writes runs/lookahead_maps.npz
 hf download incoai/Flint-DFlash2 --revision 39b0a7f7a12a14461b9eac8d90a9fcec24168889
 python -m benchmarks.latency.spec_ab --split test --prompts 20 --max-new 64 --out runs/fastest.jsonl \
-    --arms plain:pf=look,w=1 dflash:k=7,stop=1,h=1,pf=look,w=1      # add --budget-gb 8.3 for the larger cache
+    --arms plain:pf=look,w=1 dflash:k=7,stop=1,pf=look,w=1,g=3      # add --budget-gb 8.3 for the larger cache
 ```
 
 What was tried and rejected in Sprint 4: `reports/sprint4_eviction.md`, `reports/sprint4_draft_experts.md`, `reports/sprint4_ane_draft.md`.
@@ -56,7 +56,7 @@ What was tried and rejected in Sprint 4: `reports/sprint4_eviction.md`, `reports
 |---|---|---|---|
 | T1 synthetic | `uv run pytest -m synthetic` | nothing (builds `flint-tiny`) | ~2 min |
 | T2 layer slice | `uv run pytest -m layer_slice` | checkpoint, <= 6 GB | ~1 min |
-| T3 golden | `uv run pytest -m golden` | golden files from H1.1; **heavy session** | ~85 min |
+| T3 golden | `uv run pytest -m golden` | golden files from H1.1; **heavy session** | ~90 min |
 
 `uv run pytest` runs T1 + T2 (golden is excluded by default).
 

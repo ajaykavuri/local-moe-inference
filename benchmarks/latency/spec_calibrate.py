@@ -44,9 +44,9 @@ def main() -> None:
             arm = parse(r["arm"])
             kind = stop_key(arm, a.budget_gb)
             if "spec" not in r:
-                plain[arm["pf"], arm["w"]].append(r["tpot_mean_ms"])
+                plain[arm["pf"], arm["w"], arm["g"]].append(r["tpot_mean_ms"])
                 continue
-            same[kind] = arm["pf"], arm["w"]
+            same[kind] = arm["pf"], arm["w"], arm["g"]
             uses.add(f)
             for k, n, p, d_ns, v_ns, _ in r["spec"]["log"]:
                 cost[kind][k + 1].append(v_ns / 1e6)

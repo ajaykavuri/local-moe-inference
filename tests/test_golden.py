@@ -115,6 +115,13 @@ CACHED = {
     # S4.4: Flint drafts with its cached experts inside the SSD waits; without prefetch, where the waits are long
     "3gb-speculative-stall-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch=None,
                                          prefill_order="layer", prefill_ahead_min_tokens=129, draft="stall"),
+    # the GPU waits for the host inside a kernel (runtime/mlx/gated.py), without and with drafts, at both benchmark sizes
+    "3gb-gated-look-ahead-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="look-ahead",
+                                        prefill_order="layer", prefill_ahead_min_tokens=129,
+                                        decode=dict(gates=3, warm_queue=True, decode_buffer_mb=1 << 20, decode_switch_us=20)),
+    "8gb-gated-speculative-dflash-look-ahead-packed": dict(budget_gb=8.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="look-ahead",
+                                                           prefill_order="layer", prefill_ahead_min_tokens=129, draft="dflash",
+                                                           decode=dict(gates=3, warm_queue=True, decode_buffer_mb=1 << 20, decode_switch_us=20)),
     # Sprint 4: rolling speculation with every decode-loop option on; at this size guesses are both right and wrong within a token
     "3gb-rolling-speculation-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="activation",
                                            prefill_order="layer", prefill_ahead_min_tokens=129,
@@ -236,6 +243,8 @@ def test_cached_matches_golden(cached_engine, meta, rid):
         assert out.spec.accepted > 0
     if c.get("draft") == "stall":
         assert cached_engine.drafter.pieces > 0
+    if "gates" in c.get("decode", {}):
+        assert cached_engine.gates.passes > 0 and cached_engine.gates.failures == 0
     if "speculate" in c.get("decode", {}):
         assert 0 < rt.stats.spec_hits < rt.stats.spec_layers
     if c.get("scripted_budget"):

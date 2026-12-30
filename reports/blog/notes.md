@@ -21,7 +21,10 @@ Raw material, not a draft. All numbers: MacBook Pro M4 Pro, 24 GB, `flint-mixed-
 - For comparison: 14 fully loaded. We did not beat RAM, we made it optional
 - The rows come from different benchmark sets, so compare neighbours, not the ends to the decimal
 - With 8.3 GB for experts (half of them): 59.7 without prefetch, 47.4 reading ahead one layer, 42.8 reading ahead two
-  - Then drafting: 43.4 → **35.7** in its own runs, 28 tokens per second. Our record
+  - Then drafting: 43.4 → 35.7 in its own runs, 28 tokens per second
+  - Then letting the GPU wait inside a kernel: 43.0 → 35.3 without drafting, **31.4** with it, 32 tokens per second. Our record
+  - The old best measured 36.4 in those same runs, so the fair step is 36.4 → 31.4
+- The same trick at 3.3 GB: 58.7 → 57.2 with drafting, 61.9 → 59.8 without
 
 ## What worked
 - **Cache**
@@ -53,6 +56,18 @@ Raw material, not a draft. All numbers: MacBook Pro M4 Pro, 24 GB, `flint-mixed-
   - So send it ahead to the first expert layer, let the SSD start, draft meanwhile
   - 57.2 ms against 58.1 for plain drafting. Too small to be certain (−1.5%, interval −3.4 to +0.4%)
   - Against no drafting it is a clear gain: −5% (interval −9 to −1.5%)
+- **Letting the GPU wait inside a kernel** (instead of stopping it at each of the 47 expert layers)
+  - Before: the GPU stops, the CPU looks up the experts, the GPU is started again; about 9 ms per pass lost
+  - Now: a tiny kernel spins until the CPU says where the experts are; three layers are always queued behind it
+  - 8.3 GB: −18% without drafting; with drafting −13.5% against the old best (interval 10 to 17%)
+  - 3.3 GB: only −3%, because the saved time turns into waiting for the SSD
+  - Makes the head start useless
+  - Trap: the CPU saw nothing until the kernel ended; it took the coherent-memory trick from MLX's own fences
+  - Trap: MLX stops accepting work when more than 10 pieces are pending; behind a closed gate that is a deadlock
+  - Safety net: a gate gives up after half a second and the pass is repeated the old way
+  - Probably costs GPU energy (0.264 vs 0.229 J per token, very noisy)
+  - Relies on an undocumented Metal feature
+  - **Credit: the spinning gate is from nanoattention (github.com/justrach/nanoattention), once per token there; the memory part is MLX's fence**
 
 ## What didn't work
 - **A crystal ball for the cache** (evict what the drafts say is not needed soon)
@@ -102,9 +117,6 @@ Raw material, not a draft. All numbers: MacBook Pro M4 Pro, 24 GB, `flint-mixed-
 - Safe claim: one laptop, one user, exact outputs, all the numbers including the bad ones
 
 ## A lead for later
-- Letting the GPU wait for the CPU inside a kernel, instead of stopping at each of the 47 expert layers: 9 ms less per pass in a test with made-up weights, same bits. Not in the engine yet
-  - Idea from nanoattention (github.com/justrach/nanoattention), which does it once per token
-  - Trap: the CPU saw nothing until the kernel ended; it took the coherent-memory trick from MLX's own fences
 - Evicting by "which experts usually follow the ones just used": about 11% fewer misses than now, no drafts needed. Simulation only
 
 ## Papers to credit
@@ -117,4 +129,4 @@ Raw material, not a draft. All numbers: MacBook Pro M4 Pro, 24 GB, `flint-mixed-
 - Neural Engine: Mirror Speculative Decoding 2510.13161, NPUMoE 2604.18788, Orion 2603.06728
 
 ## Where the details are
-- `reports/gpu_idle_slowdown.md`, `sprint3_predictors.md`, `sprint4_drafting.md`, `sprint4_eviction.md`, `sprint4_draft_experts.md`, `sprint4_ane_draft.md`, `gpu_lockup.md`, `sprint3_kv.md`
+- `reports/gpu_handoff.md`, `gpu_idle_slowdown.md`, `sprint3_predictors.md`, `sprint4_drafting.md`, `sprint4_eviction.md`, `sprint4_draft_experts.md`, `sprint4_ane_draft.md`, `gpu_lockup.md`, `sprint3_kv.md`

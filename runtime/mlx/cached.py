@@ -190,6 +190,7 @@ class CacheRuntime:
             raise ValueError(f"wait_mode must be one of {WAIT_MODES}")
         self.wait_mode = wait_mode
         self.warm_queue = warm_queue
+        self.gated = False                       # inside a gated pass (gated.py): the GPU spins at a gate and stays awake by itself
         self.filler = None                       # callable: useful GPU work for the stalls, instead of throwaway kernels; see `wait`
         self.guess: dict[int, list[int]] = {}    # MoE position -> the top_k experts last predicted for it (branch.py's gate)
         self._resolve_wait_mode()
@@ -219,7 +220,7 @@ class CacheRuntime:
         CPU-GPU round trip (~170 us), so on average the reads had been done for ~80 us before the engine noticed.
         filler: queues a small piece of other work and returns how many seconds it keeps the GPU busy, or None if it has none
         (speculative.StallDrafter)."""
-        if self.active_wait == "warm" and self.phase.get("phase") == "decode":
+        if self.active_wait == "warm" and self.phase.get("phase") == "decode" and not self.gated:
             while self.filler is not None:
                 busy = self.filler()
                 if busy is None:
@@ -484,10 +485,11 @@ class CacheRuntime:
             self.note_prompt_routes(self.pos[layer], ids)
         return out
 
-    def fetch(self, layer: int, ids: np.ndarray, logits, phase: str, ahead: bool, t0: int, planned=None):
+    def fetch(self, layer: int, ids: np.ndarray, logits, phase: str, ahead: bool, t0: int, planned=None, ready=None):
         """The host's part of one MoE call, right after its router was read back (`t0`: when waiting for it began): bookkeeping, demand
         reads, early prefetches, and waiting until every expert of the call is in its slot. Returns the CallPlan.
-        planned(plan): called once the slots are final and the reads are under way, before waiting for them."""
+        planned(plan): called once the slots are final and the reads are under way, before waiting for them.
+        ready(plan): called right away if every expert is there already, before predictions and prefetches; otherwise not at all."""
         st = self.stats
         st.sync_ns += time.perf_counter_ns() - t0
         self._reap()
@@ -505,6 +507,8 @@ class CacheRuntime:
 
         if self.pending:                              # queued reads this layer turned out not to need: out of the way first
             self._cancel_stale(layer, set(int(e) for e in uniq))
+        if ready is not None and not plan.reads and not plan.waits:
+            ready(plan)
         early_futs = []
         if ahead and self.early:
             early_futs = [self.io.submit(layer, e, s, "demand") for e, s in plan.reads]
