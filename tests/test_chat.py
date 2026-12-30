@@ -1,19 +1,19 @@
-"""The chat (chat/, runtime/mlx/profiles.py): conversations give the tokens and logits of the fully loaded model, whatever the engine does to be
+"""The chat (chat/, engine/runtime/profiles.py): conversations give the tokens and logits of the fully loaded model, whatever the engine does to be
 fast and however an answer ended; and the terminal part."""
 
 import mlx.core as mx
 import numpy as np
 import pytest
 
-from cache.manager import CacheConfig
+from engine.cache.manager import CacheConfig
 from chat import cli
 from chat.session import ChatSession, ContextFull, Done, Text
-from runtime.mlx import profiles
-from runtime.mlx.engine import build_engine, close_engine, generate
-from runtime.mlx.kv import checkpoint, make_kv, restore
-from runtime.mlx.profiles import Runner
-from runtime.mlx.sampling import Sampling
-from runtime.mlx.speculative import CopyDrafter, Drafter, generate_speculative
+from engine.runtime import profiles
+from engine.runtime.engine import build_engine, close_engine, generate
+from engine.runtime.kv import checkpoint, make_kv, restore
+from engine.runtime.profiles import Runner
+from engine.runtime.sampling import Sampling
+from engine.runtime.speculative import CopyDrafter, Drafter, generate_speculative
 from tests.test_correctness_synthetic import CHUNK
 
 synthetic = pytest.mark.synthetic

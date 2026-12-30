@@ -1,4 +1,4 @@
-"""Gated decoding (runtime/mlx/gated.py): the GPU waits for the host inside a kernel. Same bits as fully resident execution, same cache
+"""Gated decoding (engine/runtime/gated.py): the GPU waits for the host inside a kernel. Same bits as fully resident execution, same cache
 bookkeeping as the normal loop, and no way to hang: gates that give up, failing reads and errors of the host all end the pass quickly."""
 
 import gc
@@ -8,9 +8,9 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from cache.manager import CacheConfig
-from runtime.mlx.engine import build_engine, close_engine, generate
-from runtime.mlx.speculative import CopyDrafter, SelfDrafter, StallDrafter, generate_speculative
+from engine.cache.manager import CacheConfig
+from engine.runtime.engine import build_engine, close_engine, generate
+from engine.runtime.speculative import CopyDrafter, SelfDrafter, StallDrafter, generate_speculative
 from tests.test_activation import lens  # noqa: F401  (fixture)
 from tests.test_correctness_synthetic import CHUNK, NEW_TOKENS, PROMPTS, assert_same
 from tests.test_lookahead import look  # noqa: F401  (fixture)
@@ -192,8 +192,8 @@ def test_off_by_default_memory_flat_and_options_checked(tiny_spec, tiny_manifest
 
 def test_the_answer_is_only_taken_when_complete(tiny_spec, tiny_manifest):
     """The flag alone does not open a gate: the slot words must carry the pass number too."""
-    from runtime.mlx.branch import Front
-    from runtime.mlx.gated import OPEN, SLOTS, GatedDecode
+    from engine.runtime.branch import Front
+    from engine.runtime.gated import OPEN, SLOTS, GatedDecode
 
     e = _engine(tiny_spec, tiny_manifest, 30, 0)
     try:

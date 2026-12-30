@@ -18,14 +18,14 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
-from adapters.flint.spec import load_model_config, spec_from_config
-from common.memwatch import MemWatch
-from common.pagecache import evict_checkpoint
-from common.sysinfo import run_manifest
-from runtime.mlx.engine import build_engine, generate
-from runtime.mlx.profiles import ACTIVATION_MAPS, tuned_policy_kw
-from storage.manifest.build import manifest_path_from_config
-from traces.prompts import load_suite, render
+from engine.adapters.flint.spec import load_model_config, spec_from_config
+from engine.common.memwatch import MemWatch
+from engine.common.pagecache import evict_checkpoint
+from engine.common.sysinfo import run_manifest
+from engine.runtime.engine import build_engine, generate
+from engine.runtime.profiles import ACTIVATION_MAPS, tuned_policy_kw
+from engine.storage.manifest.build import manifest_path_from_config
+from engine.traces.prompts import load_suite, render
 
 
 def select(suite, split: str | None, ids: list[str] | None, limit: int | None):
@@ -167,16 +167,16 @@ def main() -> None:
                       + ("  INVALID_SWAP" if m.invalid_swap else ""), flush=True)
     if ev_f is not None:
         ev_f.close()
-    from runtime.mlx.engine import close_engine
+    from engine.runtime.engine import close_engine
 
     close_engine(eng)
 
 
 # ----------------------------------------------------------------------------- cached-mode helpers
 def cached_engine_kwargs(a, spec, manifest) -> dict:
-    from cache.manager import CacheConfig
-    from cache.sim import layer_weights_from_traces, load
-    from traces.collect import dataset_dir
+    from engine.cache.manager import CacheConfig
+    from engine.cache.sim import layer_weights_from_traces, load
+    from engine.traces.collect import dataset_dir
 
     nb = spec.expert_nbytes(spec.moe_layers[0])
     pf_slots = (a.prefetch_slots or 2 * a.prefetch_m) if a.prefetch != "none" else 0
@@ -191,12 +191,12 @@ def cached_engine_kwargs(a, spec, manifest) -> dict:
           "overlap": not a.no_early_start, "wait_mode": a.wait_mode, "prefill_order": a.prefill_order,
           "prefill_ahead_min_tokens": a.prefill_ahead_min_tokens}
     if a.prefill_order == "layer":
-        from traces.popularity import prefill_popularity
+        from engine.traces.popularity import prefill_popularity
 
         kw["prefill_hot"] = prefill_popularity()
     if a.prefetch != "none":
         if a.prefetch_min_score == "tuned":
-            from common.sysinfo import REPO_ROOT
+            from engine.common.sysinfo import REPO_ROOT
 
             t = json.loads((REPO_ROOT / "configs/prefetch_tuned.json").read_text())["tiers"]
             kw["prefetch_min_score"] = float(t[a.prefetch]["min_score"]) if a.prefetch in t else -float("inf")
@@ -204,13 +204,13 @@ def cached_engine_kwargs(a, spec, manifest) -> dict:
             kw["prefetch_min_score"] = float(a.prefetch_min_score)
         a.prefetch_min_score_resolved = kw["prefetch_min_score"]
     if a.prefetch == "activation":
-        from prefetch.activation import EnginePredictor
+        from engine.prefetch.activation import EnginePredictor
 
         kw["predictor"], kw["predictor_desc"] = EnginePredictor.load(ACTIVATION_MAPS), {"tier": "activation", "trained_on": "train split"}
     elif a.prefetch != "none":
         kw["predictor"], kw["predictor_desc"] = trained_predictor(a.config, a.prefetch, spec)
     if a.packed:
-        from storage.packer.pack import PackedStore, default_out
+        from engine.storage.packer.pack import PackedStore, default_out
 
         path = default_out(a.config) if a.packed == "default" else Path(a.packed)
         kw["store"] = PackedStore(path, ckpt_path=spec.path, nocache=not a.no_nocache)
@@ -220,17 +220,14 @@ def cached_engine_kwargs(a, spec, manifest) -> dict:
 
 
 def trained_predictor(config, tier: str, spec):
-    """Fit on the TRAIN split with the hyperparameters chosen on VAL by prefetch.offline_eval."""
-    from cache.sim import load
-    from common.sysinfo import REPO_ROOT
-    from prefetch.ngram import NgramConfig, NgramPredictor
-    from prefetch.offline_eval import sequences
-    from traces.collect import dataset_dir
+    """Fit on the TRAIN split with the hyperparameters chosen on VAL by engine.prefetch.offline_eval."""
+    from engine.cache.sim import load
+    from engine.common.sysinfo import REPO_ROOT
+    from engine.prefetch.ngram import NgramConfig, NgramPredictor
+    from engine.prefetch.offline_eval import sequences
+    from engine.traces.collect import dataset_dir
 
-    best = {}
-    p = REPO_ROOT / "reports/data/sprint2_predictor_offline.json"
-    if p.exists():
-        best = json.loads(p.read_text()).get("best_params", {})
+    best = json.loads((REPO_ROOT / "configs/ngram_params.json").read_text())["best_params"]
     kw = {"spatial": best.get("spatial", {}), "temporal": best.get("temporal", {}), "combined": best.get("combined", {}),
           "trigram": best.get("trigram", {}), "unigram": {}}[tier]
     ds = load(dataset_dir(config))

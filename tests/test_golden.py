@@ -9,9 +9,9 @@ from functools import partial
 import numpy as np
 import pytest
 
-from benchmarks.correctness.golden import compare, golden_dir, load_golden, result_to_arrays
-from common.memwatch import MemWatch
-from common.sysinfo import REPO_ROOT
+from benchmarks.golden import compare, golden_dir, load_golden, result_to_arrays
+from engine.common.memwatch import MemWatch
+from engine.common.sysinfo import REPO_ROOT
 
 pytestmark = pytest.mark.golden
 CONFIG = REPO_ROOT / "configs/flint.yaml"
@@ -27,7 +27,7 @@ def _ids():
 
 @pytest.fixture(scope="module")
 def e1(real_spec, real_manifest):
-    from runtime.mlx.engine import build_engine
+    from engine.runtime.engine import build_engine
 
     # nocache=False: correctness does not need cold SSD reads, and page-cache hits make this faster.
     return build_engine(real_spec, "offload", real_manifest, nocache=False)
@@ -58,7 +58,7 @@ def _fault_ids():
 
 @pytest.mark.parametrize("rid", _fault_ids())
 def test_e1_fault_injection_matches_golden(real_spec, real_manifest, meta, rid):
-    from runtime.mlx.engine import build_engine, generate
+    from engine.runtime.engine import build_engine, generate
     from tests.test_correctness_synthetic import FaultyStore
 
     eng = build_engine(real_spec, "offload", real_manifest, nocache=False)
@@ -73,7 +73,7 @@ def test_e1_fault_injection_matches_golden(real_spec, real_manifest, meta, rid):
 
 @pytest.mark.parametrize("rid", _ids())
 def test_e1_matches_golden(e1, meta, rid):
-    from runtime.mlx.engine import generate
+    from engine.runtime.engine import generate
 
     g = load_golden(GDIR / f"{rid}.npz")
     with MemWatch(max_footprint=MAX_FOOTPRINT) as w:
@@ -115,7 +115,7 @@ CACHED = {
     # S4.4: Flint drafts with its cached experts inside the SSD waits; without prefetch, where the waits are long
     "3gb-speculative-stall-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch=None,
                                          prefill_order="layer", prefill_ahead_min_tokens=129, draft="stall"),
-    # the GPU waits for the host inside a kernel (runtime/mlx/gated.py), without and with drafts, at both benchmark sizes
+    # the GPU waits for the host inside a kernel (engine/runtime/gated.py), without and with drafts, at both benchmark sizes
     "3gb-gated-look-ahead-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="look-ahead",
                                         prefill_order="layer", prefill_ahead_min_tokens=129,
                                         decode=dict(gates=3, warm_queue=True, decode_buffer_mb=1 << 20, decode_switch_us=20)),
@@ -136,9 +136,9 @@ CACHED = {
 @pytest.fixture(scope="module", params=sorted(CACHED))
 def cached_engine(request, real_spec, real_manifest):
     from benchmarks.run import trained_predictor
-    from cache.manager import CacheConfig
-    from runtime.mlx.engine import build_engine, close_engine
-    from storage.packer.pack import PackedStore, default_out
+    from engine.cache.manager import CacheConfig
+    from engine.runtime.engine import build_engine, close_engine
+    from engine.storage.packer.pack import PackedStore, default_out
 
     c = CACHED[request.param]
     nb = real_spec.expert_nbytes(real_spec.moe_layers[0])
@@ -146,28 +146,28 @@ def cached_engine(request, real_spec, real_manifest):
     if c["packed"]:
         d = default_out(CONFIG)
         if not (d / "manifest.json").exists():
-            pytest.skip("packed store not built (python -m storage.packer.pack)")
+            pytest.skip("packed store not built (python -m engine.storage.packer.pack)")
         kw["store"] = PackedStore(d, ckpt_path=real_spec.path, nocache=True)
     if c["prefetch"] == "activation":
-        from benchmarks.run import ACTIVATION_MAPS
-        from prefetch.activation import EnginePredictor
+        from engine.runtime.profiles import ACTIVATION_MAPS
+        from engine.prefetch.activation import EnginePredictor
 
         if not ACTIVATION_MAPS.exists():
-            pytest.skip("predictor not trained (python -m traces.router_inputs, then python -m prefetch.activation_eval)")
+            pytest.skip("predictor not trained (python -m engine.traces.router_inputs, then python -m engine.prefetch.activation_eval)")
         kw["predictor"] = EnginePredictor.load(ACTIVATION_MAPS)
     elif c["prefetch"] == "look-ahead":
-        from benchmarks.latency.lookahead_ab import LOOKAHEAD_MAPS
-        from prefetch.activation import LookaheadPredictor
+        from engine.runtime.profiles import LOOKAHEAD_MAPS
+        from engine.prefetch.activation import LookaheadPredictor
 
         if not LOOKAHEAD_MAPS.exists():
-            pytest.skip("maps not trained (python -m traces.router_inputs, then python -m prefetch.lookahead_eval)")
+            pytest.skip("maps not trained (python -m engine.traces.router_inputs, then python -m engine.prefetch.lookahead_eval)")
         kw["lookahead"] = LookaheadPredictor.load(LOOKAHEAD_MAPS, cuts=(0.4, 0.6), m=6, top_k=real_spec.top_k)
         kw["lookahead_readers"] = 2
     elif c["prefetch"]:
         kw["predictor"], _ = trained_predictor(CONFIG, c["prefetch"], real_spec)
     kw["prefill_order"] = c.get("prefill_order", "chunk")     # the Sprint 2 configurations keep covering the chunk order
     if kw["prefill_order"] == "layer":
-        from traces.popularity import prefill_popularity
+        from engine.traces.popularity import prefill_popularity
 
         kw |= dict(prefill_ahead_min_tokens=c["prefill_ahead_min_tokens"], prefill_hot=prefill_popularity())
     cfg = CacheConfig(int(c["budget_gb"] * 1e9 // nb), 256, policy=c["policy"], phase_mode=c["phase_mode"],
@@ -175,22 +175,22 @@ def cached_engine(request, real_spec, real_manifest):
     # nocache: reading through the OS file cache grows it by GBs next to a wired multi-GB pool (H2.1 saw swap grow here)
     eng = build_engine(real_spec, "cached", real_manifest, nocache=True, cache_cfg=cfg, prefetch_m=8, wait_mode="warm", **kw, **c.get("decode", {}))
     if c.get("scripted_budget"):
-        from runtime.mlx.budget import BudgetConfig, BudgetManager
+        from engine.runtime.budget import BudgetConfig, BudgetManager
 
         eng.budget = BudgetManager(eng, BudgetConfig(min_bytes=int(1.0e9), max_bytes=int(4.0e9), grow_after_s=0, cooldown_s=0),
                                    probe=_ScriptedMemory(), clock=_ScriptedMemory.clock)
     eng.golden_cfg, eng.drafter = c, None
     if c.get("draft") == "copy":
-        from runtime.mlx.speculative import CopyDrafter
+        from engine.runtime.speculative import CopyDrafter
 
         eng.drafter = CopyDrafter()
     elif c.get("draft") == "stall":
-        from runtime.mlx.speculative import StallDrafter
+        from engine.runtime.speculative import StallDrafter
 
         eng.drafter = StallDrafter(eng)
     elif c.get("draft") == "dflash":
-        from benchmarks.latency.spec_ab import dflash_path
-        from runtime.mlx.speculative import DFlashDrafter
+        from engine.runtime.profiles import dflash_path
+        from engine.runtime.speculative import DFlashDrafter
 
         try:
             eng.drafter = DFlashDrafter(eng.lm, dflash_path())
@@ -220,13 +220,13 @@ class _ScriptedMemory:
 
 @pytest.mark.parametrize("rid", _ids())
 def test_cached_matches_golden(cached_engine, meta, rid):
-    from runtime.mlx.engine import generate
+    from engine.runtime.engine import generate
 
     c = cached_engine.golden_cfg
     limit = int((max(c["budget_gb"], 4.0 if c.get("scripted_budget") else 0) * 1e9 + 300 * 1.4e6) + 4 * 2**30)
     g = load_golden(GDIR / f"{rid}.npz")
     if c.get("draft"):
-        from runtime.mlx.speculative import generate_speculative
+        from engine.runtime.speculative import generate_speculative
 
         limit += 2**30                                  # the draft model
         run = partial(generate_speculative, drafter=cached_engine.drafter, k=7, head_start=c.get("head_start", False))

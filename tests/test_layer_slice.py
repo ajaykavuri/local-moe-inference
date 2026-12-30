@@ -12,10 +12,10 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from common.sysinfo import proc_mem
-from runtime.mlx.layerstream import LayerStreamer, StreamRouteHook
-from runtime.mlx.offload import NoCache, OffloadedSwitchGLU, OffloadStats
-from storage.io.store import ExpertStore
+from engine.common.sysinfo import proc_mem
+from engine.runtime.layerstream import LayerStreamer, StreamRouteHook
+from engine.runtime.offload import NoCache, OffloadedSwitchGLU, OffloadStats
+from engine.storage.io.store import ExpertStore
 
 pytestmark = pytest.mark.layer_slice
 
@@ -103,10 +103,10 @@ def test_layer_major_prefill_bit_exact_on_real_layers(real_spec, real_manifest):
     against the upstream layers run chunk by chunk: last chunk's hidden states, every route, every KV cache."""
     from types import SimpleNamespace
 
-    from cache.manager import CacheConfig
-    from runtime.mlx.cached import CachedSwitchGLU, CacheRuntime
-    from runtime.mlx.prefill import LayerMajorPrefill
-    from runtime.mlx.routing import RouteRecorder
+    from engine.cache.manager import CacheConfig
+    from engine.runtime.cached import CachedSwitchGLU, CacheRuntime
+    from engine.runtime.prefill import LayerMajorPrefill
+    from engine.runtime.routing import RouteRecorder
 
     spec, n = real_spec, 6
     moe = [l for l in spec.moe_layers if l < n]

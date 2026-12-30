@@ -11,9 +11,9 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from adapters.flint.spec import ROUTED_ROLES
-from common.sysinfo import proc_mem
-from storage.io.store import ExpertStore, StoreIntegrityError
+from engine.adapters.flint.spec import ROUTED_ROLES
+from engine.common.sysinfo import proc_mem
+from engine.storage.io.store import ExpertStore, StoreIntegrityError
 
 
 # ----------------------------------------------------------------------------- shared checks

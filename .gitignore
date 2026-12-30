@@ -3,11 +3,11 @@ __pycache__/
 *.pyc
 .pytest_cache/
 .hypothesis/
-/runs/
-/synthetic/out/
+.ruff_cache/
 .DS_Store
 
-# Route traces (~58 MB of npz); regenerate with traces.collect
-/traces/datasets/
+# Everything the tools write: predictor maps, route traces, results, private usage tests
+/runs/
+
 .leetcode_prompts.txt
 .misc_prompts.txt

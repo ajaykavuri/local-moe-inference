@@ -5,11 +5,11 @@ import numpy as np
 import pytest
 
 from benchmarks.long_context import agreement, digest, run_session
-from cache.manager import CacheConfig
-from runtime.mlx.engine import build_engine, close_engine, generate
-from runtime.mlx.layerstream import LayerStreamer, stream_generate
+from engine.cache.manager import CacheConfig
+from engine.runtime.engine import build_engine, close_engine, generate
+from engine.runtime.layerstream import LayerStreamer, stream_generate
 from tests.test_correctness_synthetic import CHUNK, assert_same
-from traces.long_prompt import answer_found, build_case, turn2_ids
+from engine.traces.long_prompt import answer_found, build_case, turn2_ids
 
 pytestmark = pytest.mark.synthetic
 

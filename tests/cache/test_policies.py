@@ -2,13 +2,13 @@
 
 import pytest
 
-from cache.policies import LRFU, LRU, POLICIES, DecayedLFU, TinyLFU, TwoQ, make_policy
+from engine.cache.policies import LRFU, LRU, POLICIES, DecayedLFU, TinyLFU, TwoQ, make_policy
 
 pytestmark = pytest.mark.synthetic
 
 
 class Sim:
-    """Minimal fixed-capacity cache driving a policy the same way cache.manager does."""
+    """Minimal fixed-capacity cache driving a policy the same way engine.cache.manager does."""
 
     def __init__(self, policy, cap):
         self.p, self.cap, self.t, self.hits, self.n = policy, cap, 0, 0, 0

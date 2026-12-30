@@ -4,8 +4,8 @@ import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
 
-from cache.manager import CacheCapacityError, CacheConfig, SlotCache, quotas
-from cache.policies import POLICIES
+from engine.cache.manager import CacheCapacityError, CacheConfig, SlotCache, quotas
+from engine.cache.policies import POLICIES
 
 pytestmark = pytest.mark.synthetic
 

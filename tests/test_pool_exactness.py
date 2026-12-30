@@ -1,4 +1,4 @@
-"""Rule behind runtime/mlx/cached.py's two compute paths, at real Flint expert shapes:
+"""Rule behind engine/runtime/cached.py's two compute paths, at real Flint expert shapes:
 computing straight from a slot POOL (leading dim != 256) is bit-exact with the full 256-expert
 stack while indices.size < 4*256 (mlx-vlm then passes sorted_indices=False); at >= 1024 indices
 the sorted GatherQMM path reads the weight tensor's leading dim, so the runtime gathers a compact

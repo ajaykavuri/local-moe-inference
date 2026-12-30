@@ -188,8 +188,8 @@ def main(argv=None) -> int:
         from transformers import AutoTokenizer
 
         from chat.session import ChatSession
-        from runtime.mlx.profiles import FastEngine
-        from runtime.mlx.sampling import Sampling
+        from engine.runtime.profiles import FastEngine
+        from engine.runtime.sampling import Sampling
 
         engine = FastEngine(memory=a.memory, drafting=not a.no_drafting, sampled=not a.greedy)
         path = Path(engine.eng.spec.path)

@@ -17,8 +17,8 @@ from pathlib import Path
 
 import mlx.core as mx
 
-from common.memwatch import MemWatch
-from common.sysinfo import on_ac_power, run_manifest
+from engine.common.memwatch import MemWatch
+from engine.common.sysinfo import on_ac_power, run_manifest
 
 
 def converse(session, turns: list[str], *, max_new: int | None = None):
@@ -77,8 +77,8 @@ def main() -> None:
     from benchmarks.usage.suite import OUT
     from chat.cli import only_one
     from chat.session import ChatSession
-    from runtime.mlx.profiles import FOOTPRINT, FastEngine
-    from runtime.mlx.sampling import Sampling
+    from engine.runtime.profiles import FOOTPRINT, FastEngine
+    from engine.runtime.sampling import Sampling
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--config", default="configs/flint.yaml")

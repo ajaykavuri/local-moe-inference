@@ -9,11 +9,11 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from cache.manager import CacheConfig
-from prefetch.ngram import NgramConfig, NgramPredictor
-from runtime.mlx.engine import build_engine, close_engine, generate
-from runtime.mlx.prefill import StageBuffers, busy_ns
-from storage.io.store import ExpertStore
+from engine.cache.manager import CacheConfig
+from engine.prefetch.ngram import NgramConfig, NgramPredictor
+from engine.runtime.engine import build_engine, close_engine, generate
+from engine.runtime.prefill import StageBuffers, busy_ns
+from engine.storage.io.store import ExpertStore
 from tests.test_correctness_synthetic import CHUNK, NEW_TOKENS, PROMPTS, assert_same
 from tests.test_memory_leaks import _no_hooks
 
@@ -192,7 +192,7 @@ def test_buffer_lifecycle_over_10k_randomized_layer_steps(tiny_spec, tiny_manife
 
 def test_illegal_transitions_raise(tiny_spec, tiny_manifest):
     st = ExpertStore(tiny_manifest, tiny_spec.path)
-    from runtime.mlx.cached import SlotPool
+    from engine.runtime.cached import SlotPool
 
     s = StageBuffers(st, SlotPool(st, 1).host, workers=2)
     l = tiny_spec.moe_layers[0]
@@ -243,7 +243,7 @@ def test_memory_flat_and_weights_detached(tiny_spec, tiny_manifest):
 
 def test_stage_weights_are_not_copied(tiny_spec, tiny_manifest):
     st = ExpertStore(tiny_manifest, tiny_spec.path)
-    from runtime.mlx.cached import SlotPool
+    from engine.runtime.cached import SlotPool
 
     s = StageBuffers(st, SlotPool(st, 1).host, workers=2)
     for b in (0, 1):
@@ -262,7 +262,7 @@ def test_stage_weights_are_not_copied(tiny_spec, tiny_manifest):
 
 
 def test_busy_ns_is_the_union_of_intervals():
-    from storage.io.aio import ReadResult
+    from engine.storage.io.aio import ReadResult
 
     r = lambda a, b, n=1: ReadResult(0, 0, 0, "demand", 0, a, b, n)
     assert busy_ns([r(5, 10), r(0, 6), r(20, 30), r(22, 25), r(40, 90, 0)]) == 20
@@ -276,7 +276,7 @@ def test_layer_order_needs_cached_mode(tiny_spec, tiny_manifest):
 def test_recording_routes_does_not_keep_full_router_outputs_alive(tiny_spec, tiny_manifest, monkeypatch):
     """The router's top-k indices are a slice of a [tokens, num_experts] array. Keeping the slices of a whole prompt kept
     those arrays too: 1.6 GB on the 32k prompt, in recording runs only."""
-    import runtime.mlx.prefill as prefill
+    import engine.runtime.prefill as prefill
 
     e = _engine(tiny_spec, tiny_manifest)
     p = np.random.default_rng(1).integers(2, 512, size=6000).tolist()
@@ -298,7 +298,7 @@ def test_recording_routes_does_not_keep_full_router_outputs_alive(tiny_spec, tin
 
 @pytest.mark.parametrize("queued", [None, 1, 2])
 def test_no_chunk_is_queued_behind_another_by_default(tiny_spec, tiny_manifest, refs, monkeypatch, queued):
-    """Several chunks in flight locked up the GPU on real long prompts (reports/gpu_lockup.md). The queue length never changes an output."""
+    """Several chunks in flight locked up the GPU on real long prompts (docs/reports/gpu_lockup.md). The queue length never changes an output."""
     e = _engine(tiny_spec, tiny_manifest)
     assert e.prefiller.max_queued == 0
     if queued is not None:
@@ -316,8 +316,8 @@ def test_no_chunk_is_queued_behind_another_by_default(tiny_spec, tiny_manifest, 
 
     try:
         with monkeypatch.context() as m:
-            m.setattr("runtime.mlx.prefill.mx.async_eval", launched)
-            m.setattr("runtime.mlx.prefill.mx.eval", waited)
+            m.setattr("engine.runtime.prefill.mx.async_eval", launched)
+            m.setattr("engine.runtime.prefill.mx.eval", waited)
             g = generate(e, LONG[-1], 1, prefill_chunk=CHUNK)              # the prompt only: decoding launches kernels of its own
         assert g.tokens == refs[-1].tokens[:1] and np.array_equal(g.routes["prefill"][2], refs[-1].routes["prefill"][2])
         assert (most[0] == 1) if queued is None else (most[0] > 1), most

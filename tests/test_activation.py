@@ -1,7 +1,7 @@
 import numpy as np
 import pytest
 
-from prefetch.activation import ActivationPredictor, hits_at, ridge
+from engine.prefetch.activation import ActivationPredictor, hits_at, ridge
 
 pytestmark = pytest.mark.synthetic
 
@@ -34,7 +34,7 @@ def lens(tiny_engines, tiny_spec):
     """Each layer's own router as the map: the untrained variant."""
     import mlx.core as mx
 
-    from prefetch.activation import EnginePredictor
+    from engine.prefetch.activation import EnginePredictor
 
     mlps = [tiny_engines["resident"].lm.model.layers[l].mlp for l in tiny_spec.moe_layers]
     W = np.stack([np.array(m.gate.weight.astype(mx.float32)) for m in mlps])
@@ -53,12 +53,12 @@ def test_engine_scores_match_the_offline_formula(lens):
 
 @pytest.mark.parametrize("early,wait,order", [(True, "block", "chunk"), (True, "warm", "layer"), (False, "block", "layer"), (True, "auto", "layer")])
 def test_engine_is_bit_exact_with_activation_prefetch(tiny_spec, tiny_manifest, tiny_engines, lens, early, wait, order, monkeypatch):
-    import common.sysinfo
-    from cache.manager import CacheConfig
-    from runtime.mlx.engine import build_engine, close_engine, generate
+    import engine.common.sysinfo
+    from engine.cache.manager import CacheConfig
+    from engine.runtime.engine import build_engine, close_engine, generate
     from tests.test_correctness_synthetic import CHUNK, NEW_TOKENS, PROMPTS, assert_same
 
-    monkeypatch.setattr(common.sysinfo, "on_ac_power", lambda: True)
+    monkeypatch.setattr(engine.common.sysinfo, "on_ac_power", lambda: True)
     e = build_engine(tiny_spec, "cached", tiny_manifest, cache_cfg=CacheConfig(8, 16, policy="lru", phase_mode="separate", prefetch_slots=6),
                      predictor=lens, prefetch_m=3, prefetch_early=early, wait_mode=wait, prefill_order=order)
     try:
@@ -72,8 +72,8 @@ def test_engine_is_bit_exact_with_activation_prefetch(tiny_spec, tiny_manifest, 
 
 
 def test_failed_prefetches_fall_back_to_demand_reads(tiny_spec, tiny_manifest, tiny_engines, lens):
-    from cache.manager import CacheConfig
-    from runtime.mlx.engine import build_engine, close_engine, generate
+    from engine.cache.manager import CacheConfig
+    from engine.runtime.engine import build_engine, close_engine, generate
     from tests.test_correctness_synthetic import CHUNK, NEW_TOKENS, PROMPTS, assert_same
 
     e = build_engine(tiny_spec, "cached", tiny_manifest, cache_cfg=CacheConfig(8, 16, policy="lru", phase_mode="separate", prefetch_slots=6),
@@ -99,8 +99,8 @@ def test_failed_prefetches_fall_back_to_demand_reads(tiny_spec, tiny_manifest, t
 
 def test_adaptive_budget_with_activation_prefetch(tiny_spec, tiny_manifest, tiny_engines, lens):
     """The cache is resized between tokens while predicted reads are in flight."""
-    from cache.manager import CacheConfig
-    from runtime.mlx.engine import build_engine, close_engine, generate
+    from engine.cache.manager import CacheConfig
+    from engine.runtime.engine import build_engine, close_engine, generate
     from tests.test_correctness_synthetic import CHUNK, NEW_TOKENS, PROMPTS, assert_same
 
     e = build_engine(tiny_spec, "cached", tiny_manifest, cache_cfg=CacheConfig(8, 16, policy="tinylfu", phase_mode="separate", prefetch_slots=6),

@@ -4,9 +4,9 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from cache.manager import CacheConfig
-from runtime.mlx.engine import build_engine, close_engine, generate
-from runtime.mlx.speculative import (CopyDrafter, Drafter, RowLinear, SelfDrafter, StallDrafter, Stopper, _moe, exact_rows, generate_speculative, install_row_linears,
+from engine.cache.manager import CacheConfig
+from engine.runtime.engine import build_engine, close_engine, generate
+from engine.runtime.speculative import (CopyDrafter, Drafter, RowLinear, SelfDrafter, StallDrafter, Stopper, _moe, exact_rows, generate_speculative, install_row_linears,
                                      uninstall_row_linears)
 from tests.test_activation import lens  # noqa: F401  (fixture)
 from tests.test_correctness_synthetic import CHUNK, NEW_TOKENS, PROMPTS, assert_same
@@ -233,11 +233,11 @@ def test_routing_on_recorded_router_inputs(real_spec):
     use recorded inputs that contain such rows (math-000 has 11; the one at token 110 gave it away)."""
     from mlx_vlm.utils import load_model
 
-    from common.sysinfo import REPO_ROOT
+    from engine.common.sysinfo import REPO_ROOT
 
-    f = REPO_ROOT / "traces/datasets/flint-b1c3058-router-inputs/math-000.npz"
+    f = REPO_ROOT / "runs/traces/flint-b1c3058-router-inputs/math-000.npz"
     if not f.exists():
-        pytest.skip("router inputs not recorded (python -m traces.router_inputs)")
+        pytest.skip("router inputs not recorded (python -m engine.traces.router_inputs)")
     lm, bad = load_model(real_spec.path, lazy=True).language_model, 0
     with np.load(f) as z:
         X = z["decode_x"][:120]                     # BF16 bits, [tokens, layer position, d]

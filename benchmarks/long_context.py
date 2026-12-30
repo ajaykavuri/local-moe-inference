@@ -4,7 +4,7 @@ second turn of the same conversation asking about a fact at 81% depth.
     # reference tokens, logits and routes from the unmodified model, one layer in RAM at a time (E0-ref)
     python -m benchmarks.long_context ref
     # the cached engine on the same conversation
-    python -m benchmarks.long_context run --prefill-order layer --repeats 3 --out runs/h3_32k/layer.jsonl
+    python -m benchmarks.long_context run --prefill-order layer --repeats 3 --out runs/long_context/layer.jsonl
 
 Turn 1 is compared with the reference: every router choice for the prompt (as a hash), and tokens, top-8 logits and
 router choices of the first 128 generated tokens. Turn 2 has no reference; it must find its own fact.
@@ -21,14 +21,14 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
-from common.memwatch import MemWatch
-from common.sysinfo import on_ac_power, run_manifest
+from engine.common.memwatch import MemWatch
+from engine.common.sysinfo import on_ac_power, run_manifest
 
 REF_TOKENS = 128
 
 
 def ref_path(config, target: int) -> Path:
-    from benchmarks.correctness.golden import golden_dir
+    from benchmarks.golden import golden_dir
 
     return golden_dir(config) / f"long_context_{target}.npz"
 
@@ -81,7 +81,7 @@ def memory_split(eng, kv_bytes: int, peak_footprint: int) -> dict:
 def measured_turn(eng, ids, max_new, *, chunk, guard, kv=None, record=False,
                   stop_on_eos=True) -> tuple[object, dict]:
     from benchmarks.run import cache_delta, cache_snapshot
-    from runtime.mlx.engine import generate
+    from engine.runtime.engine import generate
 
     c0 = cache_snapshot(eng)
     with MemWatch(**guard) as w:
@@ -103,7 +103,7 @@ def measured_turn(eng, ids, max_new, *, chunk, guard, kv=None, record=False,
 
 def run_session(eng, tok, case: dict, ref: dict | None, *, max_new, chunk, guard, record=False) -> list[dict]:
     """Both turns of the conversation, as two result rows."""
-    from traces.long_prompt import answer_found, turn2_ids
+    from engine.traces.long_prompt import answer_found, turn2_ids
 
     g1, r1 = measured_turn(eng, case["ids"], max_new, chunk=chunk, guard=guard, record=record)
     text = tok.decode(g1.tokens)
@@ -116,7 +116,7 @@ def run_session(eng, tok, case: dict, ref: dict | None, *, max_new, chunk, guard
 
 
 def cmd_ref(a, spec, cfg, case) -> None:
-    from runtime.mlx.layerstream import LayerStreamer, stream_generate
+    from engine.runtime.layerstream import LayerStreamer, stream_generate
 
     t0 = time.time()
     with MemWatch(max_footprint=int(a.max_footprint_gb * 2**30), max_swap_growth=2**30) as w:
@@ -134,8 +134,8 @@ def cmd_ref(a, spec, cfg, case) -> None:
 
 def cmd_run(a, spec, cfg, case, tok) -> None:
     from benchmarks.run import cached_engine_kwargs, tuned_policy_kw
-    from runtime.mlx.engine import build_engine, close_engine
-    from storage.manifest.build import manifest_path_from_config
+    from engine.runtime.engine import build_engine, close_engine
+    from engine.storage.manifest.build import manifest_path_from_config
 
     ref = None
     if ref_path(a.config, a.tokens).exists():
@@ -160,7 +160,7 @@ def cmd_run(a, spec, cfg, case, tok) -> None:
     with MemWatch(**guard):
         eng = build_engine(spec, "cached", manifest, kv=a.kv, **kw)
     if a.adaptive:
-        from runtime.mlx.budget import BudgetConfig, BudgetManager
+        from engine.runtime.budget import BudgetConfig, BudgetManager
 
         eng.budget = BudgetManager(eng, BudgetConfig())
     out = Path(a.out)
@@ -197,8 +197,8 @@ def cmd_run(a, spec, cfg, case, tok) -> None:
 def main() -> None:
     from transformers import AutoTokenizer
 
-    from adapters.flint.spec import load_model_config, spec_from_config
-    from traces.long_prompt import build_case
+    from engine.adapters.flint.spec import load_model_config, spec_from_config
+    from engine.traces.long_prompt import build_case
 
     ap = argparse.ArgumentParser()
     ap.add_argument("cmd", choices=("ref", "run"))
@@ -210,8 +210,8 @@ def main() -> None:
     ap.add_argument("--wait-mode", choices=("auto", "block", "warm"), default="auto")
     ap.add_argument("--repeats", type=int, default=3)
     ap.add_argument("--max-new", type=int, default=384, help="per turn; the model thinks before it answers")
-    ap.add_argument("--kv", default="bf16", help="KV format (runtime/mlx/kv.py); anything else is lossy, so the reference check is skipped")
-    ap.add_argument("--adaptive", action="store_true", help="adaptive expert-cache budget (runtime/mlx/budget.py), default thresholds")
+    ap.add_argument("--kv", default="bf16", help="KV format (engine/runtime/kv.py); anything else is lossy, so the reference check is skipped")
+    ap.add_argument("--adaptive", action="store_true", help="adaptive expert-cache budget (engine/runtime/budget.py), default thresholds")
     ap.add_argument("--no-check", action="store_true", help="skip the untimed full comparison with the reference")
     ap.add_argument("--out")
     a = ap.parse_args()

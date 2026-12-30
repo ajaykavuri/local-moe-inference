@@ -12,7 +12,7 @@ from __future__ import annotations
 import json
 import re
 
-from common.sysinfo import REPO_ROOT
+from engine.common.sysinfo import REPO_ROOT
 
 FILES = {"misc": REPO_ROOT / ".misc_prompts.txt", "leetcode": REPO_ROOT / ".leetcode_prompts.txt"}
 OUT = REPO_ROOT / "runs/usage"

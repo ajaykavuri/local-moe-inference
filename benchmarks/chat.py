@@ -17,8 +17,8 @@ from pathlib import Path
 import mlx.core as mx
 import numpy as np
 
-from common.memwatch import MemWatch
-from common.sysinfo import on_ac_power, proc_mem, run_manifest
+from engine.common.memwatch import MemWatch
+from engine.common.sysinfo import on_ac_power, proc_mem, run_manifest
 
 TURNS = ["Hi! What can you help me with?", "I want to learn to bake bread. Where do I start?", "What does kneading do?", "Can I skip it?", "Give me the simplest recipe as a list.",
          "How much would that cost, roughly?", "Now something else: write a Python function that returns the n-th Fibonacci number.", "Make it iterative.", "What is its running time?",
@@ -53,7 +53,7 @@ def by_session(session, max_new: int):
 
 def by_engine(engine, rows, ids, sampling, max_new: int) -> list[dict]:
     """The same conversation without the chat: the same tokens fed per message, nothing done with the answer."""
-    from runtime.mlx.engine import run_to_end
+    from engine.runtime.engine import run_to_end
 
     kv, out, at = engine.new_kv(), [], 0
     for r in rows:
@@ -80,8 +80,8 @@ def main() -> None:
 
     from chat.cli import only_one
     from chat.session import ChatSession
-    from runtime.mlx.profiles import FOOTPRINT, FastEngine
-    from runtime.mlx.sampling import Sampling
+    from engine.runtime.profiles import FOOTPRINT, FastEngine
+    from engine.runtime.sampling import Sampling
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--out", required=True)

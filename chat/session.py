@@ -1,6 +1,6 @@
 """A conversation with the model, without any interface: text in, events out.
 
-    session = ChatSession(engine, tokenizer)               # engine: runtime.mlx.profiles.FastEngine, or a Runner around any engine
+    session = ChatSession(engine, tokenizer)               # engine: engine.runtime.profiles.FastEngine, or a Runner around any engine
     for event in session.send("Hello"):                    # Text(kind, text) ..., Notice(text) perhaps, one Done(reason, stats) at the end
         ...
     session.stop()                                         # from any thread: ends the answer after the current pass
@@ -18,9 +18,9 @@ import threading
 import time
 from dataclasses import asdict, dataclass, field, replace
 
-from runtime.mlx.kv import checkpoint, restore
-from runtime.mlx.prefill import Cancelled
-from runtime.mlx.sampling import Sampling
+from engine.runtime.kv import checkpoint, restore
+from engine.runtime.prefill import Cancelled
+from engine.runtime.sampling import Sampling
 
 
 @dataclass(frozen=True)

@@ -6,7 +6,7 @@ import pytest
 
 from benchmarks.usage import checks
 from benchmarks.usage.suite import attach, parse
-from runtime.mlx.sampling import Sampling
+from engine.runtime.sampling import Sampling
 
 pytestmark = pytest.mark.synthetic
 

@@ -6,9 +6,9 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from cache.manager import CacheConfig
-from prefetch.ngram import NgramConfig, NgramPredictor
-from runtime.mlx.engine import build_engine, close_engine, generate
+from engine.cache.manager import CacheConfig
+from engine.prefetch.ngram import NgramConfig, NgramPredictor
+from engine.runtime.engine import build_engine, close_engine, generate
 from tests.test_correctness_synthetic import CHUNK, NEW_TOKENS, PROMPTS, assert_same
 
 pytestmark = pytest.mark.synthetic
@@ -157,7 +157,7 @@ def test_warm_wait_is_bit_exact_and_decode_only(tiny_spec, tiny_manifest, refs, 
 def test_auto_wait_mode_follows_power_source(tiny_spec, tiny_manifest, refs, predictor, monkeypatch, ac):
     """auto: GPU kept warm and prefetch off on AC power; sleep and prefetch as configured on battery; re-checked per
     request, and explicit modes override it."""
-    import common.sysinfo as si
+    import engine.common.sysinfo as si
 
     monkeypatch.setattr(si, "on_ac_power", lambda: ac)
     e = _cached(tiny_spec, tiny_manifest, CacheConfig(8, 16, phase_mode="separate", prefetch_slots=8), predictor=predictor, prefetch_m=4)
@@ -178,7 +178,7 @@ def test_auto_wait_mode_follows_power_source(tiny_spec, tiny_manifest, refs, pre
 
 def test_failed_demand_read_does_not_poison_later_requests(tiny_spec, tiny_manifest, refs):
     """A demand read that fails ends its request. The expert must not stay in the cache as if it had been read."""
-    from cache.manager import CacheConfig
+    from engine.cache.manager import CacheConfig
 
     e = _cached(tiny_spec, tiny_manifest, CacheConfig(30, 32, policy="lru", phase_mode="separate"))
     n, real, errors = {"i": 0}, e.store, 0

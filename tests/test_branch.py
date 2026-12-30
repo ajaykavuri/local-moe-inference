@@ -1,4 +1,4 @@
-"""Rolling speculation (runtime/mlx/branch.py): same tokens, logits, routes and router weights as fully resident execution, same cache
+"""Rolling speculation (engine/runtime/branch.py): same tokens, logits, routes and router weights as fully resident execution, same cache
 bookkeeping as the normal loop, for right and wrong guesses, every kind of KV cache, and failing reads."""
 
 import gc
@@ -8,10 +8,10 @@ import mlx.core as mx
 import numpy as np
 import pytest
 
-from cache.manager import CacheConfig
-from runtime.mlx.branch import rollback
-from runtime.mlx.engine import build_engine, close_engine, generate
-from runtime.mlx.kv import make_kv
+from engine.cache.manager import CacheConfig
+from engine.runtime.branch import rollback
+from engine.runtime.engine import build_engine, close_engine, generate
+from engine.runtime.kv import make_kv
 from tests.test_activation import lens  # noqa: F401  (fixture)
 from tests.test_correctness_synthetic import CHUNK, NEW_TOKENS, PROMPTS, assert_same
 
@@ -59,7 +59,7 @@ def test_bit_exact(tiny_spec, tiny_manifest, refs, lens, slots, gate, predict, e
 
 @pytest.mark.parametrize("gate", [None, "always"])
 def test_cache_sees_the_same_accesses_as_the_normal_loop(tiny_spec, tiny_manifest, gate):
-    from runtime.mlx.branch import RollingDecode
+    from engine.runtime.branch import RollingDecode
 
     a, b = _engine(tiny_spec, tiny_manifest, 30), _engine(tiny_spec, tiny_manifest, 30, speculate="always")
     b.rolling = RollingDecode(b.runtime, gate=gate, build_early=gate is None)

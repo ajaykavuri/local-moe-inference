@@ -6,11 +6,11 @@ import time
 import numpy as np
 import pytest
 
-from cache.manager import CacheConfig
-from prefetch.ngram import NgramConfig, NgramPredictor
-from runtime.mlx.engine import build_engine, close_engine, generate
-from storage.io.aio import IOPool
-from storage.io.store import ExpertStore
+from engine.cache.manager import CacheConfig
+from engine.prefetch.ngram import NgramConfig, NgramPredictor
+from engine.runtime.engine import build_engine, close_engine, generate
+from engine.storage.io.aio import IOPool
+from engine.storage.io.store import ExpertStore
 from tests.test_correctness_synthetic import CHUNK, NEW_TOKENS, PROMPTS, assert_same
 
 pytestmark = pytest.mark.synthetic

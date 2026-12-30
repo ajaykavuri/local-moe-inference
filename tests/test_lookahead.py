@@ -6,11 +6,10 @@ import time
 import numpy as np
 import pytest
 
-from cache.manager import CacheConfig
-from prefetch.activation import LookaheadPredictor
-from prefetch.lookahead_savings import SSD, A, B, Policy, simulate
-from runtime.mlx.engine import build_engine, close_engine, generate
-from storage.io.aio import PriorityIOPool
+from engine.cache.manager import CacheConfig
+from engine.prefetch.activation import LookaheadPredictor
+from engine.runtime.engine import build_engine, close_engine, generate
+from engine.storage.io.aio import PriorityIOPool
 from tests.test_correctness_synthetic import CHUNK, NEW_TOKENS, PROMPTS, assert_same
 
 pytestmark = pytest.mark.synthetic
@@ -147,38 +146,11 @@ def test_reads_are_served_by_priority():
         io.submit(0, 1, 0)
 
 
-# ------------------------------------------------------------------ timing model
-def test_ssd_model_by_hand():
-    s = SSD(2)
-    for i in range(4):
-        s.put(0.0, i, (1, i))
-    s.run(0.0)
-    assert set(s.finish) == {0, 1} and s.finish[1] == pytest.approx(A + 2 * B)
-    s.put(0.1, 9, (0,))                           # overtakes 2 and 3, not the started ones
-    assert s.wait(0.1, [9]) == pytest.approx(max(A + 2 * B, A + B + A) + B)
-    assert 2 not in s.finish
-    s.cancel(2)
-    assert s.wait(5.0, [3]) == pytest.approx(5.0) and 2 not in s.finish
-
-
-def test_perfect_look_ahead_saves_time_and_nothing_is_read_twice():
-    from cache.sim import Dataset, Trace
-
-    dec = np.arange(48).reshape(4, 6, 2) % 16
-    ds = Dataset({"r": Trace("r", "c", "test", None, dec[:0], dec)}, ["r"], list(range(6)), 16, 2, 8)
-    ids = np.repeat(np.repeat(dec[:, :, None], 3, 2), 6, 3)[..., [0, 6]]
-    cand = (ids, np.ones(ids.shape))
-    kw = dict(cache_slots=80, policy_kw={})           # no expert comes back, so the cache never hits; it only pays for the maps
-    r = {n: simulate(ds, ["r"], cand, p, **kw) for n, p in (("none", Policy(slots=0)), ("one", Policy((0.5,), 2, 3, 12)), ("three", Policy((0.5,) * 3, 2, 3, 12)))}
-    assert r["none"]["reads"] == r["one"]["reads"] == r["three"]["reads"] == 12
-    assert r["three"]["wait_ms"] < r["one"]["wait_ms"] < r["none"]["wait_ms"]
-
-
 @pytest.mark.parametrize("options", [{}, {"warm_queue": True, "decode_buffer_mb": 1 << 20, "decode_switch_us": 20, "wait_mode": "warm"}])
 def test_with_speculative_decoding_and_rolling_steps(tiny_spec, tiny_manifest, tiny_engines, look, options):
     """Every Sprint 4 option together: several tokens per pass, then one-token steps that guess residency."""
-    from runtime.mlx.branch import RollingDecode
-    from runtime.mlx.speculative import generate_speculative
+    from engine.runtime.branch import RollingDecode
+    from engine.runtime.speculative import generate_speculative
     from tests.test_speculative import Scripted
 
     e = _engine(tiny_spec, tiny_manifest, look((0.0, 0.3)), slots=30, **options)
