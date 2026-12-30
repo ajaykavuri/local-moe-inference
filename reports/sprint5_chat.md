@@ -45,7 +45,13 @@ So with drawn tokens the chat drafts at 8.3 GB and not at 3.3 GB. The random num
 
 `tests/test_chat.py` compares conversations of five messages on `flint-tiny` with the fully loaded model: same tokens, same logits and same attention caches, with and without drafting, GPU gates and drawn tokens. The next message is also exact after an answer was stopped, a prompt was stopped halfway through the layers, a read failed, or the cache shrank in the middle of an answer. With the real tokenizer, the tokens fed equal the chat template's text of the whole conversation. Ten deliberate mistakes were put into the code; nine were caught, and a check for the tenth was added.
 
-SUITES_PLACEHOLDER
+All suites were run on 2026-12-29 on the final chat code (commit `8785835`); every test passed:
+
+| Suite | Passed | Time |
+|---|---|---|
+| Synthetic (`flint-tiny`) | 397 | about 7 min, one group after another |
+| Layer slices (real weights) | 13 | 1 min 7 s |
+| Golden (full model against the saved reference outputs) | 324 | 88 min |
 
 ## Limits
 
