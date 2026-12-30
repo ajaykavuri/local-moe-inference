@@ -168,7 +168,9 @@ class Arms:
         for d in self.drafters.values():
             d.close()
         self.drafters.clear()
+        self.ios.clear()                                # they hold views of the expert pool
         close_engine(self.eng)
+        self.near = self.look = None
 
 
 # ---------------------------------------------------------------------------------- the engine for a conversation
@@ -184,6 +186,8 @@ class Runner:
     def new_kv(self) -> list:
         from runtime.mlx.kv import make_kv
 
+        if self.drafter is not None:
+            self.drafter.forget()
         return make_kv(self.eng.lm, self.eng.kv)
 
     def before_turn(self, sampled: bool) -> None: ...
@@ -202,9 +206,8 @@ class Runner:
         prefiller.cancel = cancel
         try:
             if self.drafter is None:
-                yield from generate_steps(self.eng, ids, max_new, **kw)
-            else:
-                yield from speculative_steps(self.eng, ids, max_new, self.drafter, stopper=self.stopper, k=self.k, **kw)
+                return (yield from generate_steps(self.eng, ids, max_new, **kw))
+            return (yield from speculative_steps(self.eng, ids, max_new, self.drafter, stopper=self.stopper, k=self.k, **kw))
         finally:
             prefiller.cancel = None
 
@@ -307,4 +310,4 @@ class FastEngine(Runner):
     def close(self) -> None:
         if self.eng is not None:
             self.x.close()
-            self.eng = self.drafter = None
+            self.x = self.eng = self.drafter = self.stopper = None

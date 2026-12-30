@@ -289,6 +289,27 @@ def test_memory_does_not_grow(chat):
     assert max(round_() for _ in range(5)) - base < 200_000
 
 
+@synthetic
+def test_new_conversation_and_close_free_everything(chat):
+    """An application may close the engine and go on running: the expert pool must not stay behind."""
+    import gc
+
+    s = chat(CopyDrafter(), 3)
+    for t in TURNS[:2]:
+        for _ in s.send(t, max_new=6):
+            pass
+    s.reset()
+    assert s.engine.drafter.fed == 0
+    pool = s.engine.eng.runtime.pool.nbytes
+    gc.collect()
+    mx.clear_cache()
+    before = mx.get_active_memory()
+    s.close()
+    gc.collect()
+    mx.clear_cache()
+    assert before - mx.get_active_memory() >= pool
+
+
 class Scripted:
     """An engine that says given tokens, for the parts that need no model."""
 

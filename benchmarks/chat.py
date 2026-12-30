@@ -4,7 +4,8 @@
 
 One conversation of 20 invented messages, with the most likely token (greedy) and with drawn tokens. Each conversation runs through ChatSession and
 through the engine's own loop, fed the same token ids, in alternating order: the difference is what the chat itself costs. The tokens have to be the
-same. Then `/new`: the memory in use has to come back to where it was after the first message."""
+same. Then a new conversation: after its first message the memory in use has to be what it was after the first message of the one before. (Right after
+`/new` it is not: macOS takes freed pages back only with the next work.)"""
 
 from __future__ import annotations
 
@@ -45,7 +46,9 @@ def by_session(session, max_new: int):
     ids = session.ids + session._carry
     full = memory()
     session.reset()
-    return rows, ids, {"after_first_gb": after_first, "after_last_gb": full, "after_new_gb": memory()}
+    for _ in session.send(TURNS[0], max_new=max_new):
+        pass
+    return rows, ids, {"after_first_gb": after_first, "after_last_gb": full, "after_new_and_first_gb": memory()}
 
 
 def by_engine(engine, rows, ids, sampling, max_new: int) -> list[dict]:

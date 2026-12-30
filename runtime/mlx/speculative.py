@@ -256,6 +256,9 @@ class Drafter:
     """tokens: the input tokens of the last pass that were right (the pending one first); hidden: their captured layer outputs [1, n, d * layers]."""
     def stop(self) -> None: ...
     """The generation is over, or has failed."""
+    def forget(self) -> None:
+        """The conversation is over: drop what was kept of it."""
+        self.fed = 0
     def close(self) -> None: ...
 
 
@@ -365,6 +368,9 @@ class DFlashDrafter(Drafter):
         toks, ps = mx.stack(toks), mx.stack(ps)
         mx.eval(toks, ps, *also)
         return np.array(toks).tolist(), np.array(ps).tolist()
+
+    def forget(self):
+        self.fed, self.kv, self.pending = 0, None, None
 
     def close(self):
         self.m = self.kv = self.pending = None
