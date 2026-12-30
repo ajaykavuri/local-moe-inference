@@ -1,6 +1,6 @@
 # Sprint Plan — Memory-Efficient Local MoE Inference on Apple Silicon
 
-Source spec: `02_moe_local_inference_system.md`. Primary model: **Recursive Flint**, checkpoint [`mlx-community/flint-mixed-3-4bit`](https://huggingface.co/mlx-community/flint-mixed-3-4bit) @ `b1c305855ae7c3464813815be4dbd544b22c36aa` (MLX, mixed 3/4-bit, 17.8 GB on disk, in `~/.cache/huggingface/hub`). Nemotron 3 Nano is the cross-architecture target in Sprint 5 (hybrid Mamba-2/MoE/attention); it is downloaded at the start of Sprint 5 after a disk-space check. **Qwen3.6-35B-A3B (spec §3.1) is out of scope:** there is no Qwen adapter or benchmark, and `adapters/qwen_baseline/` from §15.2 is not created.
+Source spec: `02_moe_local_inference_system.md`. Primary model: **Recursive Flint**, checkpoint [`mlx-community/flint-mixed-3-4bit`](https://huggingface.co/mlx-community/flint-mixed-3-4bit) @ `b1c305855ae7c3464813815be4dbd544b22c36aa` (MLX, mixed 3/4-bit, 17.8 GB on disk, in `~/.cache/huggingface/hub`). Nemotron 3 Nano (hybrid Mamba-2/MoE/attention) was the cross-architecture target; it is postponed (2026-12-29, see "Later") and not downloaded. **Qwen3.6-35B-A3B (spec §3.1) is out of scope:** there is no Qwen adapter or benchmark, and `adapters/qwen_baseline/` from §15.2 is not created.
 
 **Target hardware:** MacBook Pro, M4 Pro, **24 GB unified memory**, 512 GB SSD. By default macOS lets the GPU wire only about 75% of RAM (~18 GB). For **all-resident runs only**, the user raises that limit with `sudo sysctl iogpu.wired_limit_mb=20480`. The setting resets on reboot, and the run manifest records the value in effect. At 20 GB wired, only about 4 GB remains for macOS, so all-resident runs require every other app closed. Offloaded runs use the default limit, because demonstrating that they don't need the raised limit is the point of the project.
 
@@ -22,7 +22,7 @@ Full-model correctness never needs the whole model resident **at test time**. Th
 
 | Tier | What | Model | RAM | When | pytest marker |
 |---|---|---|---|---|---|
-| **T1 Synthetic** | All logic: manifest (built from synthetic safetensors shards with the same stacked-expert layout), in-place store, cache policies, pinning, dedup, prefetch fallback, prefill/decode separation, buffer lifecycle, fault injection, bit-exact offloaded-vs-resident equality | Seeded random-weight models built by the real adapters from scaled configs: `flint-tiny` (e.g. 6 layers: 1 dense + 5 MoE, 16 experts, top-2, shared expert, SWA + full attention, hidden 256) and, in Sprint 5, `nemotron-tiny` (Mamba-2 + MoE + attention, scaled-down expert count) | < 1 GB | Every commit; must run in < 2 min | `synthetic` |
+| **T1 Synthetic** | All logic: manifest (built from synthetic safetensors shards with the same stacked-expert layout), in-place store, cache policies, pinning, dedup, prefetch fallback, prefill/decode separation, buffer lifecycle, fault injection, bit-exact offloaded-vs-resident equality | Seeded random-weight models built by the real adapters from scaled configs: `flint-tiny` (e.g. 6 layers: 1 dense + 5 MoE, 16 experts, top-2, shared expert, SWA + full attention, hidden 256) and, when Nemotron is taken up, `nemotron-tiny` (Mamba-2 + MoE + attention, scaled-down expert count) | < 1 GB | Every commit; must run in < 2 min | `synthetic` |
 | **T2 Layer slice** | Real-checkpoint integration: tensor names, quantization metadata, offsets, per-layer numerics. Load embeddings + dense layers + a window of ≤ 4 MoE layers, feed recorded hidden states, and assert that offloaded output equals resident output **and** equals the upstream reference module (mlx-lm / transformers implementation of the same layer). Loop windows to cover all MoE layers. | Real checkpoint, partial | ≤ ~6 GB | Any time; light enough to run without closing apps | `layer_slice` |
 | **T3 Golden** | End-to-end correctness. Offloaded runs are compared against committed golden files: router selections per (token, layer), greedy tokens, top-k logits per step for the fixed prompt suite | Real checkpoint, offloaded at a small cache budget | Engine budget (≤ ~8 GB) | Heavy session (G5) | `golden` |
 | **T4 Benchmark** | TTFT/TPOT/memory/swap/I-O numbers for reports. Plugged in, other apps closed, fixed config, run manifest recorded; background-load script only where the experiment requires it | Real checkpoint | Per experiment | Heavy session (G5) | not pytest: `benchmarks/run.py` |
@@ -127,7 +127,7 @@ The upstream mlx-lm cross-check for Flint is therefore required, not optional.
 
 **Double buffering in decode is conditional.** Reading layer *l+1* early in decode means predicting its experts, which is the prefetch problem again. It is extended to decode only if item 2 passes its offline gate. Otherwise S3.2 reports prefill overlap and states why decode was left out.
 
-Nemotron and the final summary moved to Sprint 5, after the Sprint 4 experiments: they say nothing about drafting on Flint, and they are the safest thing to cut if time runs short.
+Nemotron and the final summary moved to Sprint 5, after the Sprint 4 experiments (Nemotron was postponed again on 2026-12-29): they say nothing about drafting on Flint, and they are the safest thing to cut if time runs short.
 
 ### Work items
 1. Double buffering with explicit buffer states (free → reading → ready → in-use → reusable) and ownership tracking. Overlap layer *l* compute with layer *l+1* reads.
@@ -135,7 +135,7 @@ Nemotron and the final summary moved to Sprint 5, after the Sprint 4 experiments
 3. KV cache: BF16 baseline, int8, 4-bit group-wise, and a TurboQuant-style configuration (≈3–4 effective bits). Each is configured per layer type (SWA vs. full attention), with key and value configs recorded separately.
 4. Adaptive memory manager: polls memory pressure and available memory, uses category reserves (§5.5), resizes the cache safely (never evicting pinned experts), and logs every budget decision.
 5. Memory-pressure workload: a scripted background allocator that ramps external memory use up and down during generation.
-6. *(Nemotron adapter: moved to Sprint 5.)*
+6. *(Nemotron adapter: postponed, see "Later".)*
 7. **32k-token long-context case.** A long-context workload with a ~32k-token prompt (a synthetic document built like the suite's `long_context` requests, with a retrieval question whose answer sits at a known depth) followed by decode, plus a two-turn session that continues from it. Flint's KV grows ~28 KiB/token (14 full-attention layers × 4 KV heads × 128 dims × K+V in BF16; the 35 sliding-window layers are capped at 513 tokens, ~37 MB), so ~0.95 GB at 32k: the point where KV starts competing with the expert cache.
 8. **Layer-major prefill.** Run every prefill chunk through layer *l* before any chunk enters layer *l+1*, keeping the prompt's hidden states (4 KB/token, ~128 MB at 32k) between layers. Each layer's experts are then read once per prompt instead of once per 512-token chunk (a chunk touches ~194 of 256 experts per layer; a long prompt ~224), so prefill reads drop from ~76% of the routed weights per chunk to ≤ 16.6 GB per prompt. While layer *l* computes, layer *l+1*'s packed file is read sequentially into the staging ring. Each (layer, chunk) step runs the same ops on the same inputs as chunk-major prefill, so outputs must stay bit-identical.
 
@@ -187,21 +187,88 @@ Nemotron and the final summary moved to Sprint 5, after the Sprint 4 experiments
 
 ---
 
-## Sprint 5 — Nemotron and Final Summary
+## Sprint 5 — Chat in the Terminal and Final Summary
 
-**Spec coverage:** §3.3, §17, §18. Moved out of Sprint 3 on 2026-12-03.
+*Changed 2026-12-29 by the user's decision: chat added, Nemotron postponed (see "Later"). Supporting other MoE models is being researched separately and is not part of this sprint unless it is added here.*
 
-**Goal:** Test whether the design generalizes to Nemotron's hybrid Mamba/MoE/attention stack, then answer the research question.
+**Goal:** Talk to Flint from the terminal at the engine's best speed, on code that a separate GUI application can use later without changes. Then answer the research question for Flint.
 
 ### Work items
-1. Nemotron 3 Nano adapter, with all values from the checkpoint config: 23 MoE / 23 Mamba-2 / 6 attention layers, 128 experts, top-k, shared-expert structure, and Mamba recurrent/conv state as its own memory category.
-2. Cross-architecture re-run of the trace analysis, cache comparison and prefetch comparison.
-3. Final summary. If Nemotron is cut, the summary covers Flint only and says so.
+1. Chat: `uv run python -m chat`, built as described below.
+2. Final summary, Flint only. It says that Nemotron was postponed.
+
+### What the chat does
+- Works like a shell: `python -m chat` loads the model once and shows a prompt. The user types a message, the answer appears below it, and the prompt comes back, until `/exit`.
+- Several turns; the answer appears token by token; Ctrl-C stops the answer and keeps what was written so far.
+- Flint thinks before it answers. The thinking is shown dimmed; `--hide-thinking` shows only a "thinking…" line.
+- After each answer one line: tokens, tokens per second, time to the first token, size of the conversation.
+- Commands: `/help`, `/new` (forget the conversation), `/system TEXT` (starts a new conversation), `/stats`, `/exit`.
+- Nothing is stored: the conversation is gone after `/new` or `/exit`.
+
+**Not in this sprint:** saved conversations, passing a prompt on the command line, the GUI, a server, tool calls, images, several users at once, compressed KV (rejected in S3.4).
+
+### How it is built
+
+**Files**
+
+| file | contents |
+|---|---|
+| `runtime/mlx/profiles.py` | builds the fastest engine. The code is in `benchmarks/latency/spec_ab.py` (`Arms`) today; it moves here and the benchmark uses it too, so chat runs what was measured |
+| `runtime/mlx/sampling.py` | chooses the next token from the logits |
+| `chat/session.py` | `ChatSession`: conversation, KV, streaming, stop, limits. Prints nothing |
+| `chat/cli.py`, `chat/__main__.py` | terminal input and output only |
+| `tests/test_chat.py` | tests on `flint-tiny` |
+
+**Interface** (the later GUI uses exactly this)
+
+```python
+session = ChatSession(engine, tokenizer, system=None, sampling=Sampling(), max_context=32_768)
+for event in session.send("Hello", max_new=4096):   # Text(kind="thinking" | "answer", text), then one Done(reason, stats)
+    ...
+session.stop()     # from any thread: ends the answer after the current pass
+session.reset()    # new conversation, same engine
+session.close()
+```
+
+Events are dataclasses with `to_dict()`, so they can be sent as JSON. `chat/session.py` imports nothing from `chat/cli.py` and nothing from `adapters/flint`. All engine calls stay on one thread; only `stop()` may come from another.
+
+**Steps, in this order.** Each ends with passing tests and its own commit.
+
+1. **Engine profiles.** Move the engine construction out of `spec_ab.py`. Two profiles, because the look-ahead cut-offs and the drafting cost table exist only for these sizes: `large` (8.3 GB for experts, about 11.5 GB in total) and `small` (3.3 GB, about 6.5 GB). `auto` takes `large` if `SystemProbe` (`runtime/mlx/budget.py`) shows enough free memory, else `small`. If the draft model or the look-ahead maps are missing, start without them and print the command that creates them. On battery: `wait_mode="auto"` and no gates, until gates are measured on battery. *Check:* `spec_ab` gives the same tokens as before, and the same speed within 3%.
+2. **Continue a conversation with drafting.** `generate` can already continue from an earlier KV (`kv=`, `keep_kv=`); `generate_speculative` always starts a new one.
+   - Add the same two arguments to `generate_speculative`.
+   - Add `Drafter.extend(ids, hidden)`, so that the draft model keeps its context between turns instead of restarting on the last message.
+   - Cut the accepted tokens at the first stop token *before* `rb.keep(...)`. Today the cut happens afterwards, so the KV can hold tokens beyond the end of the answer. Harmless for one answer, wrong for the next turn.
+3. **Streaming and stopping.** Both generation loops get `on_tokens(list) -> bool`, called after each pass; `False` ends the generation cleanly. Text is built with `tokenizers`' `DecodeStream`, which holds back incomplete characters. A stop during prompt processing is harder: layer-major prefill has then updated some layers and not others. So take a snapshot of the KV before the prompt (`_snapshot` in `speculative.py`) and restore it.
+4. **Sampling.** The engine only picks the most likely token today. The checkpoint recommends temperature 1.0, top-p 0.95, top-k 20; chat uses that by default, `--greedy` gives today's behaviour, `--seed` repeats a run.
+   - With drafting: draw the token for position *n* with random numbers that depend only on the seed and *n*, and accept a drafted token only if it equals the drawn one. The text is then the same with and without drafting, so the exactness tests still apply.
+   - Fewer drafts will be accepted than with greedy decoding, on which all our speeds were measured. Refit the stopping rule on validation prompts. If drafting is not faster with sampling, chat uses it only with `--greedy`.
+5. **`ChatSession`.**
+   - The token ids are the truth, not the text: turning text back into tokens can give other tokens.
+   - Each turn feeds only the new part: `<|user|>…<|assistant|>` rendered by the checkpoint's own chat template. The thinking stays in the context.
+   - **Trap:** Flint can end its turn by generating `<|user|>` itself (stop tokens 150001, 150003, 150005, 150018). The stop token is dropped, never fed, or the next turn would contain it twice. If an answer ended by `stop()` or `max_new`, its last token was not fed yet and has to go in front of the next turn.
+   - Context limit 32,768 tokens, the longest length we tested. BF16 KV takes about 29 KB per token, so about 0.95 GB at the limit (computed). At the limit `send` refuses with a clear message and suggests `/new`; nothing is cut silently.
+   - Route recording is off, so nothing grows with the conversation except the KV and the token list.
+6. **Memory.** A lock file allows only one engine at a time; a second start says so and exits. Between turns, and at most once per second between passes, compare free memory with the budget manager's thresholds and go from `large` to `small` when it runs short (`rt.resize`; outputs do not change). The KV has to be counted in this. `close()` runs on every way out, including errors and Ctrl-C.
+7. **Terminal.** `prompt_toolkit` (new dependency) for pasting several lines and for getting earlier messages back with the arrow keys (in memory only, no history file). Colour only on a terminal. Ctrl-C while answering stops the answer; at an empty prompt it asks to use `/exit`. A short README section with the command and the setup it needs.
 
 ### Postconditions
-- [ ] **S5.1** For Nemotron, `python -m adapters.nemotron3_nano.inspect` derives the layer map from the checkpoint, and a test asserts the counts. `nemotron-tiny` passes `pytest -m synthetic` (including Mamba-state carry across prefill chunks), and Nemotron layer slices pass `pytest -m layer_slice`. Golden files are generated (layer-streaming reference, plus an end-to-end upstream mlx-lm cross-check if the checkpoint fits in 24 GB with zero swap; the report says whether it did), and `pytest -m golden` passes on ≥ 20 prompts. The memory report lists Mamba state separately from KV.
-- [ ] **S5.2** `reports/sprint5_cross_arch.md` re-runs the trace analysis (S1.8), the cache comparison (S2.3 subset), and the prefetch comparison (S2.7 subset) on Nemotron, and states which components transferred and which are model-specific.
-- [ ] **S5.3** `reports/final_summary.md` contains the E0–E15 results table for Flint (and the applicable subset for Nemotron). Each row links to its config and raw data, and the summary answers the §18 research question directly, including negative results.
+- [ ] **S5.1 Correct.** `tests/test_chat.py` passes on `flint-tiny`: conversations of at least 4 turns give the same tokens and logits as the fully loaded engine given the same turns, with and without drafting, gates and sampling (same seed); for turns that ended normally, the fed token ids equal the chat template's rendering of the whole conversation; stopping during the prompt and during the answer leaves a KV from which the next turn is still exact. `pytest -m synthetic`, `-m layer_slice` and `-m golden` pass with the changed loops.
+- [ ] **S5.2 Fast and safe with the real model.** `reports/sprint5_chat.md` gives time to the first token and ms per token for a 20-turn conversation in both profiles, greedy and sampled, and compares ms per token with the engine alone on the same prompts (at most 5% slower). Swap growth is at most 64 MB, and after `/new` the memory in use is back within 100 MB of its value after the first turn. The user has tried the chat and confirmed that it works for them.
+- [ ] **S5.3 Summary.** `reports/final_summary.md` contains the E0–E15 results table for Flint. Each row links to its config and raw data, and the summary answers the §18 research question directly, including negative results, and says that Nemotron was postponed.
+
+---
+
+## Later — Nemotron (postponed 2026-12-29)
+
+**Spec coverage:** §3.3, §17, §18. Not scheduled: half of its layers are Mamba layers, whose running state cannot simply be shortened, so taking back rejected drafts would need new code.
+
+1. Nemotron 3 Nano adapter, with all values from the checkpoint config: 23 MoE / 23 Mamba-2 / 6 attention layers, 128 experts, top-k, shared-expert structure, and Mamba recurrent/conv state as its own memory category.
+2. Cross-architecture re-run of the trace analysis, cache comparison and prefetch comparison.
+
+**When it is taken up, it is done when:**
+- [ ] **L1** For Nemotron, `python -m adapters.nemotron3_nano.inspect` derives the layer map from the checkpoint, and a test asserts the counts. `nemotron-tiny` passes `pytest -m synthetic` (including Mamba-state carry across prefill chunks), and Nemotron layer slices pass `pytest -m layer_slice`. Golden files are generated (layer-streaming reference, plus an end-to-end upstream mlx-lm cross-check if the checkpoint fits in 24 GB with zero swap; the report says whether it did), and `pytest -m golden` passes on ≥ 20 prompts. The memory report lists Mamba state separately from KV.
+- [ ] **L2** `reports/cross_arch.md` re-runs the trace analysis (S1.8), the cache comparison (S2.3 subset), and the prefetch comparison (S2.7 subset) on Nemotron, and states which components transferred and which are model-specific.
 
 ---
 
@@ -220,7 +287,8 @@ Claude notifies the user before each one.
 | 3 | H3.1c | KV compression benchmarks (S3.4), and the 32k case with the best accepted KV configuration |
 | 3 | H3.2 | E15 memory-pressure runs (`scripts/h3_2_adaptive.sh`, done 2026-12-23) and the 32k case with the adaptive budget (done 2026-12-24) |
 | 3 | H3.3 | Router-input capture (`python -m traces.router_inputs`) and prefetch from activations (`scripts/h3_3_activation_prefetch.sh`), done 2026-12-24 |
-| 5 | H5.1 | Nemotron golden generation, traces, and cross-arch benchmarks |
+| 5 | H5.1 | Golden regression with the changed generation loops, refit of the stopping rule for sampling, and the 20-turn chat runs |
+| later | – | Nemotron golden generation, traces, and cross-arch benchmarks |
 
 ## Dependency notes
 - Sprint 2 prediction work (items 7–11) depends on the **S1.8 go/no-go**. If temporal or spatial signal is absent, drop that predictor tier and say so in S2.5 rather than building it anyway.
