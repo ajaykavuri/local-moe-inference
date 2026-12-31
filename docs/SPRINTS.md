@@ -197,7 +197,7 @@ Nemotron and the final summary moved to Sprint 5, after the Sprint 4 experiments
 
 ### Work items
 1. Chat: `uv run python -m chat`, built as described below.
-2. Final summary, Flint only. It says that Nemotron was postponed.
+2. Final summary, Flint only. It says that Nemotron was postponed. *(Moved to Sprint 6, S6.9.)*
 
 ### What the chat does
 - Works like a shell: `python -m chat` loads the model once and shows a prompt. The user types a message, the answer appears below it, and the prompt comes back, until `/exit`.
@@ -257,7 +257,7 @@ Events are dataclasses with `to_dict()`, so they can be sent as JSON. `chat/sess
 ### Postconditions
 - [x] **S5.1 Correct.** (2026-12-29) `tests/test_chat.py` passes on `flint-tiny`: conversations of at least 4 turns give the same tokens and logits as the fully loaded engine given the same turns, with and without drafting, gates and sampling (same seed); for turns that ended normally, the fed token ids equal the chat template's rendering of the whole conversation; stopping during the prompt and during the answer leaves a KV from which the next turn is still exact. `pytest -m synthetic`, `-m layer_slice` and `-m golden` pass with the changed loops.
 - [x] **S5.2 Fast and safe with the real model.** (2026-12-29) `reports/sprint5_chat.md` gives time to the first token and ms per token for a 20-turn conversation in both profiles, greedy and sampled, and compares ms per token with the engine alone on the same prompts (at most 5% slower). Swap growth is at most 64 MB, and after `/new` and one message the memory in use is back within 100 MB of its value after the first turn of the conversation before. The user has tried the chat and confirmed that it works for them.
-- [ ] **S5.3 Summary.** `docs/reports/final_summary.md` contains the E0–E15 results table for Flint. Each row links to its report and names the commit that holds its raw data, and the summary answers the §18 research question directly, including negative results, and says that Nemotron was postponed.
+- **S5.3 Summary.** *Moved to Sprint 6 as S6.9 on 2026-12-30.*
 
 ---
 
@@ -307,6 +307,7 @@ Items are done in this order. Each one is tried on the bench first and gets its 
    - **Step c:** move the look-ahead prediction, then the draft. In Sprint 4 a draft took 6.1 ms there, against 4.9 ms for the leaner one on the GPU, so moving the draft pays only if the GPU has other useful work in the meantime.
    - Whatever is kept is off by default, because a macOS update can break it.
 8. **Tune again and measure everything together.** The rule that decides how many drafted tokens to check, and the look-ahead cut-offs, were fitted to the old costs. Refit them on the validation prompts (`benchmarks/spec_calibrate.py`), then measure both chat sizes. The 3.3 GB setup has not been tried with any of these changes.
+9. **Final summary** of the whole project, Flint only (moved from Sprint 5).
 
 **Tried before the sprint, not planned:** sending the certain token ahead of the drafted ones, stricter guesses, splitting single reads, reusing leftover drafts, a 4-bit draft model, and evicting by n-gram tables (`docs/reports/sprint4_eviction.md`, corrected).
 
@@ -322,8 +323,8 @@ Items are done in this order. Each one is tried on the bench first and gets its 
 - [ ] **S6.6 Running ahead (optional gate).** Either kept, if the bench is at least 0.5 ms per token faster, or the report says why it was not built or not kept.
 - [ ] **S6.7 Neural Engine (gate).** The report answers step a and, if it runs on this macOS version, step b with the slowdown in ms per token. Step c only if that slowdown is at most 1 ms per token; kept if the bench is at least 0.5 ms per token faster.
 - [ ] **S6.8 All together.** With everything that was kept, the three test groups pass, and the full engine takes at most 26 ms per token at 8.3 GB and is not slower than today at 3.3 GB. Swap growth is at most 64 MB, and 20 chat turns leave no memory behind (same check as S5.2). `docs/reports/sprint6_speed.md` lists every item with its gain or the reason it was dropped.
-
-The final summary (S5.3) is written after S6.8, so that it contains the final speed.
+  - **If 26 ms is missed:** S6.8 still counts as done if items 1 to 7 have each been built or ruled out with measurements, and the report shows where the remaining time goes, in ms per token. This exception covers only the 26 ms; every other condition of S6.8 still has to hold.
+- [ ] **S6.9 Final summary** (S5.3, moved here so that it contains the final speed). `docs/reports/final_summary.md` contains the E0–E15 results table for Flint and the results of Sprint 6. Each row links to its report and, where the raw data is in git, names the commit that holds it. The summary answers the §18 research question directly, including negative results, and says that Nemotron was postponed.
 
 ---
 
