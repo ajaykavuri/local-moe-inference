@@ -2,8 +2,11 @@
 
 [Plan and status](SPRINTS.md) · [notes for the blog](blog_notes.md)
 
+**[Final summary](reports/final_summary.md)** (Sprint 6 on the full model is still open)
+
 ## Speed
 
+- [Sprint 6: the lowest time per token](reports/sprint6_speed.md)
 - [The GPU waits for experts inside a kernel: the fastest setup](reports/gpu_handoff.md)
 - [Drafting with a small model, look-ahead reads, cheaper waits](reports/sprint4_drafting.md)
 - [Why the GPU has to be kept warm](reports/gpu_idle_slowdown.md)
