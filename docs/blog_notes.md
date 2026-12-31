@@ -79,7 +79,7 @@ Raw material, not a draft. All numbers: MacBook Pro M4 Pro, 24 GB, `flint-mixed-
 
 ## What didn't work
 - **A crystal ball for the cache** (evict what the drafts say is not needed soon)
-  - Found in RAM: 50% with what the engine uses, 56% best without drafts, 57.5% with drafts, 75% perfect
+  - Found in RAM: 55% with what the engine uses, 56% best without drafts, 57.5% with drafts, 75% perfect
   - Drafts close 8% of the gap to perfect; the goal was 33%
   - Even the *true* experts of the next 8 tokens close only 33%
 - **Drafting inside every SSD wait** (the original idea of the sprint)
@@ -124,8 +124,9 @@ Raw material, not a draft. All numbers: MacBook Pro M4 Pro, 24 GB, `flint-mixed-
 - Head start: no paper found that does exactly this, but not all were read in full. Say it that way
 - Safe claim: one laptop, one user, exact outputs, all the numbers including the bad ones
 
-## A lead for later
-- Evicting by "which experts usually follow the ones just used": about 11% fewer misses than now, no drafts needed. Simulation only
+## A lead that was wrong
+- "Evicting by which experts usually follow the ones just used gives 11% fewer misses": taken back on 2026-12-30
+- That simulator underrated our own cache rule. The one that matches the engine shows no real difference (found in RAM: 55.9 vs 55.2% at 3.3 GB, 82.6 vs 82.8% at 8.3 GB)
 
 ## Papers to credit
 - Drafting for offloaded experts: MoE-SpeQ 2511.14102, SP-MoE 2510.10302, SpecMoEOff 2508.21706, DraftExpert 2607.24434

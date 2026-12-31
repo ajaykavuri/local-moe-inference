@@ -29,7 +29,7 @@ Share of expert accesses in decode that find the expert in RAM. A miss may leave
 | 16 tokens | 47.9% | 67.0% | 85.0% | 57% |
 | perfect (Belady) | 48.4% | 75.3% | 92.2% | 100% |
 
-DFlash-2 closes 16% of the gap at 0.83 GB and nothing at 8.3 GB. The choice of baseline does not decide the result: counted from the best policy that uses only history (2Q) it closes 20% at 3.3 GB, and from the engine's TinyLFU 29%, both still under a third.
+DFlash-2 closes 16% of the gap at 0.83 GB and nothing at 8.3 GB. The choice of baseline does not decide the result: counted from the best policy that uses only history (2Q) it closes 20% at 3.3 GB, and from the engine's TinyLFU 29% (too much, because this simulator underrates TinyLFU, see below), both still under a third.
 
 ## Why not
 
@@ -39,7 +39,14 @@ DFlash-2 closes 16% of the gap at 0.83 GB and nothing at 8.3 GB. The choice of b
 
 ## What is worth keeping
 
-**N-gram eviction was the best policy that needs no draft at all three sizes.** It uses a table from Sprint 2: which experts usually follow the ones the last token used. At 3.3 GB it hits 5.6 points more often than the engine's TinyLFU, about 11% fewer misses. This is a simulator result without prefetching; it has not been tried in the engine.
+**Nothing for the engine.** *Corrected 2026-12-30: this section used to recommend n-gram eviction, with "about 11% fewer misses" than the engine's TinyLFU. That was wrong.* The simulator behind the table above underrates TinyLFU. The Sprint 2 simulator, whose hit rates matched the real engine exactly, gives:
+
+| found in RAM during decode | 0.83 GB | 3.3 GB | 8.3 GB |
+|---|---|---|---|
+| TinyLFU as the engine uses it (Sprint 2 simulator) | 30.3% | 55.2% | 82.8% |
+| n-gram (table above) | 27.1% | 55.9% | 82.6% |
+
+So n-gram eviction is no better than what the engine already does, apart from 0.7 points at 3.3 GB, too little to trust across two different simulators. The decision against drafts stands: next to the higher TinyLFU values, their lead is smaller still.
 
 ## Method and limits
 

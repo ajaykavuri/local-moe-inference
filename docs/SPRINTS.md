@@ -261,6 +261,72 @@ Events are dataclasses with `to_dict()`, so they can be sent as JSON. `chat/sess
 
 ---
 
+## Sprint 6 — The Lowest Time per Token
+
+*Planned 2026-12-30. File names in this section are the current ones.*
+
+**Goal:** Bring the setup with half of the experts in RAM (8.3 GB) as close as possible to the fastest this Mac allows, with outputs that stay identical bit for bit. Today it takes about 32 ms per token. The target is 26 ms or less in the full engine, about 38 tokens per second.
+
+### What we know before starting
+
+**Where the time goes** (full model, 20 held-out prompts, drafting and gates, 31.7 ms per token): 16.5 ms waiting for experts, 13.0 ms for Flint's own work, 2.2 ms drafting. The SSD is idle for 6.0 ms, and 4.5 of those lie between two passes: about 13 ms per pass in which the output layer, the draft and the next pass's first layers run one after the other.
+
+**What the changes gave on a test bench.** The bench runs the engine's own code with real SSD reads and GPU work. Only the contents of the experts are stand-ins, and the expert choices come from a recording of the full model.
+
+| 20 prompts | ms per token | SSD busy | SSD idle between passes, per token |
+|---|---|---|---|
+| Today (the full model's recording: 32.2) | 32.1 | 78% | 4.9 ms |
+| Items 1 and 5: less work between passes, early guesses | 27.9 | 90% | 1.4 ms |
+| Item 2: compact experts | 28.3 | 74% | 4.7 ms |
+| Items 1, 2 and 5 | 24.9 | 86% | 1.6 ms |
+
+About 0.4 ms of the gain is a step that only the benchmark does. **None of this has run in the full engine yet.**
+
+**The limit:** with perfect knowledge of the next reads, a simulator ends at about 22 ms per token with the SSD busy 95% of the time. Beyond that, only fewer, smaller or faster reads help.
+
+### Work items
+
+Items are done in this order. Each one is tried on the bench first and gets its own commit. Items 3 to 7 stay in the engine only if they pass their gate; a "no" is written up.
+
+1. **Shorten the work between passes.**
+   - The output layer reads its weights once for all tokens instead of once per token: 2.9 → 1.65 ms for three tokens, same bits.
+   - A leaner draft: compiled, smaller sorts, only the first 65,536 vocabulary entries. 6.5 → 4.9 ms, and 99% of the drafts are the same. It is queued on the GPU right behind the output layer.
+   - A separate high-priority thread tells the waiting GPU where the experts are. In passes of one to three tokens, the GPU was already waiting for our Python code in 65–83% of the layers.
+2. **Compact experts, on the SSD and in RAM.**
+   - Nearly every bias is −4 times its scale, so one 16-bit number replaces the two. The few exceptions (0.01%) go into a 220 KB table. An expert shrinks from 84 to 78 pages of 16 KiB, and 6,052 instead of 5,620 fit into the same memory.
+   - The GPU computes with the compact form directly. This needs our own version of MLX's quantized multiply (credit MLX, MIT license). A prototype gives the same bits for all 12,032 experts.
+   - The new files take 15.4 GB and the disk has about 24 GB free. So the packer converts one layer at a time and removes a layer's old packed file only after the new one has been compared with the checkpoint. The checkpoint itself stays untouched.
+3. **A faster multiply.** Rebuilding the scales costs about 1.2 ms per three-token pass (8.9 against 7.6 ms without it). Find out how much of that and of the rest can be saved. The expected gain is small: in the simulator, 20% less GPU time per layer saves 0.4 ms per token.
+4. **Keep the SSD at full speed while it is busy.** It averages 3.8 GB/s during decoding and can do 4.4. Closing that gap would save at most about 3 ms per token. First candidate: read each expert in two halves with four readers, which was 5–8% faster for three or more experts at once, measured on its own. A third reader for whole experts gave nothing.
+5. **Guess experts between passes.** About 2 ms after a pass ends, the next token is known, and tables can guess its experts while the draft is still running. The gain is uncertain: 0.7 ms on the bench with today's experts, but only 0.1 ms in the simulator with compact ones, because the tables take 99 MB from the cache. Smaller tables, for the first layers only, are worth a try.
+6. **Optional: run ahead.** While a layer waits for the SSD, the GPU continues with the experts that are in RAM and so learns early how the next pass starts. Twelve layers before the end of a pass it is right 92% of the time. The simulator expects only about 0.4 ms on top of the other items.
+7. **Side experiment: the Neural Engine without Core ML.** In Sprint 4, drafting on the Neural Engine slowed Flint by 9.9 ms per token, and the cause was never found. [ane-native](https://github.com/paoloanzn/ane-native) (BSD 3-Clause) makes a new test possible. It bypasses Core ML, and its experimental Metal interface lets the GPU hand work to the Neural Engine, and take the results back, through shared events: the CPU submits the job but does not wait for it.
+   - **What could move there:** only work whose errors cannot change the output, because the Neural Engine calculates in 16 bits. That is the look-ahead prediction (about 1 ms per token, estimated) and the draft (2.2 ms today, less after item 1). So about 3 ms is the upper limit.
+   - **Step a:** read the code, pin a commit, and run its example and Metal benchmark. It uses a private Apple framework and was verified on an M4 with macOS 26.7.1; this Mac runs 27.0.1.
+   - **Step b:** repeat the Sprint 4 slowdown test on the bench, with a job of the drafter's size. If the slowdown is gone, Core ML's CPU work was the likely cause. If it is still there, shared memory bandwidth is the likely one, and the experiment ends.
+   - **Step c:** move the look-ahead prediction, then the draft. In Sprint 4 a draft took 6.1 ms there, against 4.9 ms for the leaner one on the GPU, so moving the draft pays only if the GPU has other useful work in the meantime.
+   - Whatever is kept is off by default, because a macOS update can break it.
+8. **Tune again and measure everything together.** The rule that decides how many drafted tokens to check, and the look-ahead cut-offs, were fitted to the old costs. Refit them on the validation prompts (`benchmarks/spec_calibrate.py`), then measure both chat sizes. The 3.3 GB setup has not been tried with any of these changes.
+
+**Tried before the sprint, not planned:** sending the certain token ahead of the drafted ones, stricter guesses, splitting single reads, reusing leftover drafts, a 4-bit draft model, and evicting by n-gram tables (`docs/reports/sprint4_eviction.md`, corrected).
+
+### Postconditions
+
+"Faster" always means: 20 held-out prompts, both setups in alternating order, and a 95% interval of the difference that excludes zero. For the full model that is at least 5 repeats. The step that only the benchmark does is left out on both sides. Reports go into `docs/reports/`; raw data stays in `runs/`, outside git.
+
+- [ ] **S6.1 Between passes.** With item 1 on, `pytest -m synthetic`, `-m layer_slice` and `-m golden` pass. In the full engine it is at least 2 ms per token faster than today's setup, and the SSD is idle for at most 8 ms between two passes (about 13 today).
+- [ ] **S6.2 Compact experts.** A test compares all 12,032 converted experts with the checkpoint, bit for bit, and the outputs of all 47 expert layers with those of the present format. The three test groups of S6.1 pass. The cache holds at least 6,000 experts in the same memory, the full engine is at least 2 ms per token faster than after S6.1, and at least 10 GB of disk stay free during the conversion.
+- [ ] **S6.3 Multiply (gate).** Kept if the GPU time for the experts falls by at least 10% for passes of 1, 3 and 4 tokens with identical bits, and the bench is at least 0.3 ms per token faster.
+- [ ] **S6.4 SSD speed (gate).** The report gives GB/s while busy, before and after. Kept if the bench is at least 0.5 ms per token faster.
+- [ ] **S6.5 Guesses between passes (gate).** Measured on top of items 1 and 2, with the memory of the tables taken out of the cache. Kept if the bench is at least 0.5 ms per token faster.
+- [ ] **S6.6 Running ahead (optional gate).** Either kept, if the bench is at least 0.5 ms per token faster, or the report says why it was not built or not kept.
+- [ ] **S6.7 Neural Engine (gate).** The report answers step a and, if it runs on this macOS version, step b with the slowdown in ms per token. Step c only if that slowdown is at most 1 ms per token; kept if the bench is at least 0.5 ms per token faster.
+- [ ] **S6.8 All together.** With everything that was kept, the three test groups pass, and the full engine takes at most 26 ms per token at 8.3 GB and is not slower than today at 3.3 GB. Swap growth is at most 64 MB, and 20 chat turns leave no memory behind (same check as S5.2). `docs/reports/sprint6_speed.md` lists every item with its gain or the reason it was dropped.
+
+The final summary (S5.3) is written after S6.8, so that it contains the final speed.
+
+---
+
 ## Later — Nemotron (postponed 2026-12-29)
 
 **Spec coverage:** §3.3, §17, §18. Not scheduled: half of its layers are Mamba layers, whose running state cannot simply be shortened, so taking back rejected drafts would need new code.
@@ -290,6 +356,9 @@ Claude notifies the user before each one.
 | 3 | H3.2 | E15 memory-pressure runs (`scripts/h3_2_adaptive.sh`, done 2026-12-23) and the 32k case with the adaptive budget (done 2026-12-24) |
 | 3 | H3.3 | Router-input capture (`python -m traces.router_inputs`) and prefetch from activations (`scripts/h3_3_activation_prefetch.sh`), done 2026-12-24 |
 | 5 | H5.1 | Golden regression with the changed generation loops, refit of the stopping rule for sampling, and the 20-turn chat runs |
+| 6 | H6.1 | Golden regression and speed after item 1 (S6.1) |
+| 6 | H6.2 | Golden regression and speed with compact experts (S6.2) |
+| 6 | H6.3 | Refit of the stopping rule, golden regression, speed at 8.3 and 3.3 GB, 20 chat turns (S6.8) |
 | later | – | Nemotron golden generation, traces, and cross-arch benchmarks |
 
 ## Dependency notes
