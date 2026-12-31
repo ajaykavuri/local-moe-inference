@@ -50,9 +50,10 @@ def tuned_policy_kw(policy: str, budget_gb: float) -> dict:
 
 class Arms:
     """Builds the engine once and switches it between arms. An arm is a drafter and its options, see benchmarks/spec_ab.py.
-    wait_mode: "warm" keeps the GPU awake during reads (all benchmarks); "auto" does so on AC power only."""
+    wait_mode: "warm" keeps the GPU awake during reads (all benchmarks); "auto" does so on AC power only.
+    form: how the experts are stored, see storage.packer.compact.open_experts."""
 
-    def __init__(self, config, arms, budget_gb, *, timeline=False, bits=8, wait_mode="warm"):
+    def __init__(self, config, arms, budget_gb, *, timeline=False, bits=8, wait_mode="warm", form="auto"):
         from engine.adapters.flint.spec import load_model_config, spec_from_config
         from engine.cache.manager import CacheConfig
         from engine.prefetch.activation import EnginePredictor, LookaheadPredictor
@@ -61,15 +62,16 @@ class Arms:
         from engine.runtime.lean import LeanDrafter
         from engine.runtime.speculative import CopyDrafter, DFlashDrafter, SelfDrafter, StallDrafter
         from engine.storage.manifest.build import manifest_path_from_config
-        from engine.storage.packer.pack import PackedStore, default_out
+        from engine.storage.packer.compact import open_experts
         from engine.traces.popularity import prefill_popularity
 
         self.cfg, self.spec, self.config = load_model_config(config), spec_from_config(config), config
         self.arms, self.budget = {a: parse(a) for a in arms}, budget_gb * 1e9
-        self.nb = self.spec.expert_nbytes(self.spec.moe_layers[0])
+        store = open_experts(config, self.spec.path, form)
+        self.nb = store.nbytes
         smax = max(a["s"] for a in self.arms.values())
         self.eng = build_engine(self.spec, "cached", json.loads(manifest_path_from_config(config).read_text()), wait_mode=wait_mode, record_events=timeline,
-                                store=PackedStore(default_out(config), ckpt_path=self.spec.path, nocache=True), prefill_hot=prefill_popularity(),
+                                store=store, prefill_hot=prefill_popularity(),
                                 predictor=EnginePredictor.load(ACTIVATION_MAPS) if ACTIVATION_MAPS.exists() else None, prefetch_m=6,
                                 cache_cfg=CacheConfig(int(self.budget // self.nb), 256, policy="tinylfu", phase_mode="separate", prefetch_slots=max(smax, 6),
                                                       policy_kw=tuned_policy_kw("tinylfu", budget_gb)))

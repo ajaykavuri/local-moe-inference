@@ -66,6 +66,14 @@ class SlotPool:
         a = self.arrays[role]
         return a.view(mx.bfloat16) if role in self.bf16 else a
 
+    def weights(self) -> dict:
+        """What `CacheRuntime.apply` computes with: role -> tensor of all slots."""
+        return {r: self.tensor(r) for r in self.roles}
+
+    def stack(self, lo: int, hi: int) -> dict:
+        """Rows lo..hi in the form of the unmodified model, for MLX's own kernels. No copy here."""
+        return {r: self.tensor(r)[lo:hi] for r in self.roles}
+
     def _views(self) -> None:
         for r, a in self.arrays.items():
             self.host[r] = h = np.asarray(a)
@@ -116,6 +124,16 @@ class SlotPool:
             self.nbytes = self.expert_nbytes * self.n_slots
 
 
+def make_pool(store, n_slots: int) -> SlotPool:
+    from engine.storage.packer.compact import CompactStore
+
+    if isinstance(store, CompactStore):
+        from engine.runtime.compact import CompactPool
+
+        return CompactPool(store, n_slots)
+    return SlotPool(store, n_slots)
+
+
 @dataclass
 class CacheStats:
     calls: int = 0
@@ -149,12 +167,12 @@ class CacheRuntime:
     def __init__(self, spec, store, cfg: CacheConfig, phase_ref: dict, *, predictor=None, prefetch_m: int = 8,
                  io_workers: int = 16, record_events: bool = False, overlap: bool = True,
                  min_score: float = 0.0, wait_mode: str = "auto", prefetch_early: bool | None = None, lookahead=None, lookahead_readers: int = 2,
-                 warm_queue: bool = False):
+                 warm_queue: bool = False, urgent: bool = False):
         """prefetch_early: predict and submit the next layer's reads right behind this layer's demand reads, instead of after they
         finished. Default: on for the activation predictor, off for the n-gram tables (as measured in Sprint 2).
         lookahead: a engine.prefetch.activation.LookaheadPredictor instead of `predictor`: read for several layers ahead, nearest first, behind the
         demand reads (off by default; numbers in docs/reports/sprint4_drafting.md).
-        warm_queue: see `wait`."""
+        warm_queue: see `wait`. urgent: the look-ahead readers run with priority (aio.urgent_thread)."""
         from engine.storage.io.aio import IOPool, PriorityIOPool
 
         if lookahead is not None and predictor is not None:
@@ -170,10 +188,10 @@ class CacheRuntime:
         self.phase = phase_ref
         self.events: list | None = [] if record_events else None
         self.cache = SlotCache(cfg, self.moe, self.E, events=self.events)
-        self.pool = SlotPool(store, cfg.total_slots)
+        self.pool = make_pool(store, cfg.total_slots)
         self.look = lookahead is not None
         self.io_workers = io_workers
-        self.io = PriorityIOPool(store, self.pool.host, workers=lookahead_readers) if self.look else IOPool(store, self.pool.host, workers=io_workers)
+        self.io = PriorityIOPool(store, self.pool.host, workers=lookahead_readers, urgent=urgent) if self.look else IOPool(store, self.pool.host, workers=io_workers)
         self.predictor = predictor = lookahead if self.look else predictor
         self.M = lookahead.m if self.look else prefetch_m if predictor is not None else 0
         self.from_x = getattr(predictor, "from_activations", False)      # predicts from the router input, not from past routes
@@ -577,17 +595,31 @@ class CacheRuntime:
         if ids.size < self.compact_threshold:
             self.stats.pool_calls += 1
             lut[plan.experts] = np.asarray(plan.slots, dtype=ids.dtype)
-            w = {r: self.pool.tensor(r) for r in self.pool.roles}
+            w = self.pool.weights()
         else:
             self.stats.compact_calls += 1
             rows = mx.array(np.asarray(plan.slots, dtype=np.uint32))
-            w = {r: self.pool.tensor(r)[rows] for r in self.pool.roles}
+            w = self.pool.weights()
+            w = {r: a[rows] for r, a in w.items()} if type(w) is dict else w.expanded(rows)
             lut[plan.experts] = np.arange(len(plan.experts), dtype=ids.dtype)
         return self.apply(mod, w, x, mx.array(lut[ids]), args, kwargs)
 
+    def mixture(self, mlp, x, slots, share):
+        """The output of the MoE block `mlp` for its input x, given the experts' slots [1, T, k] and their weights: SparseMoeBlock.__call__ after the router."""
+        w = self.pool.weights()
+        if type(w) is not dict and w.own:
+            y = w.mixed(x, slots, share)
+        else:
+            y = (self.apply(mlp.switch_mlp, w, x, slots).astype(mx.float32) * share[..., None]).sum(axis=-2).astype(x.dtype)
+        return y if mlp.shared_expert is None else y + mlp.shared_expert(x)
+
     @staticmethod
     def apply(mod, w: dict, x, idx, args=(), kwargs={}):
-        """Run the upstream SwitchGLU with weight tensors `w` (role -> [n, ...]) and row indices `idx`."""
+        """Run the upstream SwitchGLU with weight tensors `w` (role -> [n, ...]) and row indices `idx`. Compact weights bring their own multiply."""
+        if type(w) is not dict:
+            if w.own:
+                return w.network(x, idx)
+            w, idx = w.expanded(idx.reshape(-1)), mx.arange(idx.size, dtype=mx.uint32).reshape(idx.shape)
         inner = mod._inner
         try:
             for p in ("gate_proj", "up_proj", "down_proj"):

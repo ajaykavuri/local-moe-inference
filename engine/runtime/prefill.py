@@ -67,10 +67,10 @@ class StageBuffers:
     """Two whole-layer expert buffers with explicit states. Main thread only (reads run in the IOPool)."""
 
     def __init__(self, store, cache_host: dict, *, workers: int = 16):
-        from engine.runtime.cached import SlotPool
+        from engine.runtime.cached import make_pool
 
         self.E = store.num_experts
-        self.pool = SlotPool(store, 2 * self.E)
+        self.pool = make_pool(store, 2 * self.E)
         self.src = _Source(store, cache_host)
         self.io = IOPool(self.src, self.pool.host, workers=workers, queue_limit=4 * self.E)
         self.state = ["free", "free"]
@@ -131,10 +131,9 @@ class StageBuffers:
         return out
 
     def use(self, b: int) -> dict:
-        """role -> [E, ...] weights of the layer, as views of the buffer (no copy)."""
+        """role -> [E, ...] weights of the layer: views of the buffer, but for compact experts scales and biases are written out."""
         self._to(b, "in_use")
-        lo = b * self.E
-        return {r: self.pool.tensor(r)[lo : lo + self.E] for r in self.pool.roles}
+        return self.pool.stack(b * self.E, (b + 1) * self.E)
 
     def release(self, b: int) -> None:
         """Only after the GPU finished every kernel that reads the buffer."""

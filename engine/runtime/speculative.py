@@ -213,8 +213,7 @@ def block_forward(lm, tokens, kv, capture=(), rb: Rollback | None = None, on_rou
             return x
 
         def finish(f, slots):
-            m = model.layers[f.layer].mlp
-            x = f.h + _mix(m, f.x, rt.apply(m.switch_mlp, {r: rt.pool.tensor(r) for r in rt.pool.roles}, f.x, slots), f.weights)
+            x = f.h + rt.mixture(model.layers[f.layer].mlp, f.x, slots, f.weights)
             if f.layer in capture:
                 sink[f.layer] = x
             return x
@@ -442,7 +441,7 @@ class _ResidentOnly:
         for key, (_, slot) in rt.cache.where.items():
             if key not in rt.cache.inflight:
                 res[key // E, key % E], lut[key // E, key % E] = True, slot
-        w = {r: rt.pool.tensor(r) for r in rt.pool.roles}
+        w = rt.pool.weights()
         self.saved = []
         for l in rt.moe:
             b = eng.lm.model.layers[l].mlp
@@ -561,7 +560,7 @@ class StallDrafter(Drafter):
             hit = where.get(base + e)
             if hit is not None and base + e not in inflight:
                 res[e], lut[e] = True, hit[1]
-        return _resident_moe(rt, b, x, mx.array(res), mx.array(lut), {r: rt.pool.tensor(r) for r in rt.pool.roles})[0]
+        return _resident_moe(rt, b, x, mx.array(res), mx.array(lut), rt.pool.weights())[0]
 
 
 # ---------------------------------------------------------------------------------- the loop

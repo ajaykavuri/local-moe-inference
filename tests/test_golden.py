@@ -122,6 +122,12 @@ CACHED = {
     "8gb-gated-speculative-dflash-look-ahead-packed": dict(budget_gb=8.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="look-ahead",
                                                            prefill_order="layer", prefill_ahead_min_tokens=129, draft="dflash",
                                                            decode=dict(gates=3, warm_queue=True, decode_buffer_mb=1 << 20, decode_switch_us=20)),
+    # S6.1: less work between two passes (lean.py, gates with a thread of their own), with and without drafts
+    "8gb-lean-speculative-packed": dict(budget_gb=8.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="look-ahead", prefill_order="layer",
+                                        prefill_ahead_min_tokens=129, draft="lean",
+                                        decode=dict(gates=8, lean=True, warm_queue=True, decode_buffer_mb=1 << 20, decode_switch_us=20)),
+    "3gb-lean-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="look-ahead", prefill_order="layer",
+                            prefill_ahead_min_tokens=129, decode=dict(gates=8, lean=True, warm_queue=True, decode_buffer_mb=1 << 20, decode_switch_us=20)),
     # Sprint 4: rolling speculation with every decode-loop option on; at this size guesses are both right and wrong within a token
     "3gb-rolling-speculation-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="activation",
                                            prefill_order="layer", prefill_ahead_min_tokens=129,
@@ -188,12 +194,14 @@ def cached_engine(request, real_spec, real_manifest):
         from engine.runtime.speculative import StallDrafter
 
         eng.drafter = StallDrafter(eng)
-    elif c.get("draft") == "dflash":
+    elif c.get("draft") in ("dflash", "lean"):
         from engine.runtime.profiles import dflash_path
+        from engine.runtime.lean import LeanDrafter
         from engine.runtime.speculative import DFlashDrafter
 
         try:
             eng.drafter = DFlashDrafter(eng.lm, dflash_path())
+            eng.drafter = LeanDrafter(eng.drafter) if c["draft"] == "lean" else eng.drafter
         except FileNotFoundError:                       # huggingface_hub's LocalEntryNotFoundError is one
             close_engine(eng)
             pytest.skip("draft model not downloaded (incoai/Flint-DFlash2)")
@@ -229,7 +237,7 @@ def test_cached_matches_golden(cached_engine, meta, rid):
         from engine.runtime.speculative import generate_speculative
 
         limit += 2**30                                  # the draft model
-        run = partial(generate_speculative, drafter=cached_engine.drafter, k=7, head_start=c.get("head_start", False))
+        run = partial(generate_speculative, drafter=cached_engine.drafter, k=7, head_start=c.get("head_start", False), lean=c["draft"] == "lean")
     else:
         run = generate
     with MemWatch(max_footprint=limit, max_swap_growth=2**30) as w:
@@ -239,8 +247,10 @@ def test_cached_matches_golden(cached_engine, meta, rid):
     assert not errs, errs
     rt = cached_engine.runtime
     assert not rt.cache.pins and not rt.pending
-    if c.get("draft") == "dflash":
+    if c.get("draft") in ("dflash", "lean"):
         assert out.spec.accepted > 0
+    if c.get("draft") == "lean":
+        assert cached_engine.rows_once
     if c.get("draft") == "stall":
         assert cached_engine.drafter.pieces > 0
     if "gates" in c.get("decode", {}):

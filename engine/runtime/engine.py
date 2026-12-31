@@ -59,7 +59,7 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
                  prefill_order: str | None = None, prefill_hot=None, prefill_ahead_min_tokens: int | None = None,
                  kv=None, prefetch_early: bool | None = None, lookahead=None, lookahead_readers: int = 2,
                  speculate: str | None = None, warm_queue: bool = False, decode_buffer_mb: int | None = None,
-                 decode_switch_us: float | None = None, gates: int = 0) -> Engine:
+                 decode_switch_us: float | None = None, gates: int = 0, lean: bool = False) -> Engine:
     """mlx_cache_limit: cap on MLX's freed-buffer cache in offload modes. Slot tensors have a
     different size on nearly every call, so uncapped the allocator cache grows ~0.25 GB per MoE
     layer during prefill (measured: 8 GiB by layer 28 of one 512-token chunk); 512 MiB keeps a
@@ -70,6 +70,7 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
     kv: KVConfig or preset name (engine/runtime/kv.py). Anything but None / "bf16" is lossy.
     speculate: "predicted" or "always": run decode steps through engine/runtime/branch.py. Cached mode only; same outputs.
     gates: how many layers to queue on the GPU behind gates while decoding (3 is best; 0: off), see engine/runtime/gated.py. Same outputs.
+    lean: the gates are served by a thread of their own, and it and the readers get priority (gated.py). Queue about 8 layers then.
     warm_queue: see CacheRuntime.wait.
     decode_buffer_mb: MLX commits a command buffer once the tensors it uses exceed 50 MB. It counts whole tensors, so every kernel that
     reads the multi-GB expert pool forces a commit of its own. A large value lets decode steps batch them. Applies to decode only.
@@ -119,7 +120,7 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
                                        prefetch_m=prefetch_m, io_workers=io_workers, record_events=record_events,
                                        overlap=overlap, min_score=prefetch_min_score, wait_mode=wait_mode,
                                        prefetch_early=prefetch_early, lookahead=lookahead, lookahead_readers=lookahead_readers,
-                                       warm_queue=warm_queue)
+                                       warm_queue=warm_queue, urgent=lean)
             if speculate is not None:
                 from engine.runtime.branch import RollingDecode
 
@@ -127,7 +128,7 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
             if gates:
                 from engine.runtime.gated import GatedDecode
 
-                eng.gates = GatedDecode(eng.runtime, lead=gates)
+                eng.gates = GatedDecode(eng.runtime, lead=gates, threaded=lean)
             if prefill_order == "layer":
                 from engine.runtime.prefill import LayerMajorPrefill
 

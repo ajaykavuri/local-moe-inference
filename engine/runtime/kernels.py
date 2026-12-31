@@ -32,8 +32,8 @@ def mlx_functions() -> str:
 # and share its cache, so the matrix is read from memory once and not once per token.
 _ROWS = """
   constexpr int VPT = BITS == 8 ? 8 : 16, BLOCK = VPT * 32, STEP = 64 / VPT, RPS = 4, WB = C * BITS / 8;
-  const uint gid = simdgroup_index_in_threadgroup, lid = thread_index_in_simdgroup, t = gid % NV, part = gid / NV;
-  const int row0 = threadgroup_position_in_grid.y * (RPS * PARTS) + part * RPS;
+  const uint NV = p[0], gid = simdgroup_index_in_threadgroup, lid = thread_index_in_simdgroup, t = gid % NV, part = gid / NV;
+  const int row0 = threadgroup_position_in_grid.y * (RPS * p[1]) + part * RPS;
   const device uint8_t* ws = (const device uint8_t*)w + size_t(row0) * WB + lid * (VPT * BITS / 8);
   size_t g = size_t(row0) * (C / 64) + lid / STEP;
   const device X* xp = x + t * C + lid * VPT;
@@ -49,7 +49,7 @@ _ROWS = """
 
 @cache
 def _rows_kernel():
-    return mx.fast.metal_kernel(name="qmv_rows_once", input_names=["x", "w", "sc", "bi"], output_names=["y"], header=mlx_functions(), source=_ROWS)
+    return mx.fast.metal_kernel(name="qmv_rows_once", input_names=["x", "w", "sc", "bi", "p"], output_names=["y"], header=mlx_functions(), source=_ROWS)
 
 
 def fits(layer) -> bool:
@@ -64,8 +64,8 @@ def rows_once(layer, x) -> mx.array:
     """x [T, C] times a quantized layer, T <= 16: the bits of T separate one-row products."""
     T, C = x.shape
     R, parts = layer["weight"].shape[0], 2 if T <= 8 else 1
-    return _rows_kernel()(inputs=[x, layer["weight"], layer["scales"], layer["biases"]],
-                          template=[("X", x.dtype), ("BITS", layer.bits), ("NV", T), ("PARTS", parts), ("C", C), ("R", R)],
+    return _rows_kernel()(inputs=[x, layer["weight"], layer["scales"], layer["biases"], mx.array([T, parts], mx.uint32)],
+                          template=[("X", x.dtype), ("BITS", layer.bits), ("C", C), ("R", R)],
                           grid=(32 * T * parts, R // (4 * parts), 1), threadgroup=(32 * T * parts, 1, 1),
                           output_shapes=[(T, R)], output_dtypes=[x.dtype])[0]
 

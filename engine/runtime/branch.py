@@ -84,12 +84,7 @@ class RollingDecode:
         return x
 
     def _finish(self, model, f: Front, slots):
-        m, rt = model.layers[f.layer].mlp, self.rt
-        routed = rt.apply(m.switch_mlp, {r: rt.pool.tensor(r) for r in rt.pool.roles}, f.x, slots)
-        out = (routed.astype(mx.float32) * f.weights[..., None]).sum(axis=-2).astype(f.x.dtype)
-        if m.shared_expert is not None:
-            out = out + m.shared_expert(f.x)
-        return f.h + out
+        return f.h + self.rt.mixture(model.layers[f.layer].mlp, f.x, slots, f.weights)
 
     @staticmethod
     def _send(nxt) -> None:
