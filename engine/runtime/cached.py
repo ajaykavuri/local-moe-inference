@@ -576,13 +576,16 @@ class CacheRuntime:
         t_sync_end = time.perf_counter_ns()
         ph["sync_ns"] += t_sync_end - t0
 
-        if self.pending:                              # queued reads this layer turned out not to need: out of the way first
-            self._cancel_stale(layer, set(int(e) for e in uniq))
         if ready is not None and not plan.reads and not plan.waits:
             ready(plan)
         early_futs = []
-        if ahead and self.early:
+        if ahead and self.look:                       # a sorted queue: these go first, whatever else is in it
             early_futs = [self.io.submit(layer, e, s, "demand") for e, s in plan.reads]
+        if self.pending:                              # queued reads this layer turned out not to need
+            self._cancel_stale(layer, set(int(e) for e in uniq))
+        if ahead and self.early:
+            if not self.look:
+                early_futs = [self.io.submit(layer, e, s, "demand") for e, s in plan.reads]
             if self.look:
                 for e in plan.waits:                  # still queued: needed now
                     if layer * self.E + e in self.pending:

@@ -250,20 +250,27 @@ class CountMinSketch:
         self._b = [int(x) for x in rng.integers(0, 2**31 - 1, depth)]
         self.sample = sample or 10 * self.width
         self._n = 0
+        self._flat = memoryview(self.table).cast("B").cast("i")       # single numbers: several times faster than through numpy
+        self._where: dict = {}                                        # key -> its places in _flat
 
     def _cols(self, k):
-        return [((a * k + b) % 2_147_483_647) % self.width for a, b in zip(self._a, self._b)]
+        at = self._where.get(k)
+        if at is None:
+            at = self._where[k] = tuple(r * self.width + ((a * k + b) % 2_147_483_647) % self.width for r, (a, b) in enumerate(zip(self._a, self._b)))
+        return at
 
     def add(self, k):
-        for r, c in enumerate(self._cols(k)):
-            self.table[r, c] += 1
+        flat = self._flat
+        for i in self._cols(k):
+            flat[i] += 1
         self._n += 1
         if self._n >= self.sample:
-            self.table >>= 1
+            self.table >>= 1                                          # in place: _flat sees it
             self._n //= 2
 
     def estimate(self, k) -> int:
-        return int(min(self.table[r, c] for r, c in enumerate(self._cols(k))))
+        flat = self._flat
+        return min(flat[i] for i in self._cols(k))
 
 
 class TinyLFU(Policy):
