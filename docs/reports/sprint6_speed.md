@@ -56,8 +56,24 @@ On the bench this is worth 0.32 ms per token [0.04, 0.69].
 | Look-ahead on the Neural Engine | nothing to gain: without it the GPU is no faster (+0.03 ms) |
 | Dropping a wrong draft in the middle of a pass | simulator: −0.05 ms [−0.22, +0.12]. Wrong drafts are recognised too late: 34% of them twelve layers before the end, at the price of 2% of the right ones |
 | Metal's own SSD queue | slower than ordinary reads: 2.6 against 4.2 GB/s with two reads at a time |
+| Faster SSD reads | bench: halves with four readers 0.0 ms [−0.9, +1.3], thirds +0.2, quarters +0.7, tiny reads that keep the SSD awake +0.1 [−0.3, +0.5]. Readers in a Python interpreter of their own: −0.5 [−1.1, 0.0], 3.93 → 4.07 GB/s while busy, not certain enough |
 
 **The Neural Engine question of Sprint 4 has an answer.** There, drafting on it through Core ML slowed Flint by about 10 ms per token. Jobs of similar size sent through [ane-native](https://github.com/paoloanzn/ane-native) (commit `0cb30b5`), which bypasses Core ML, do not slow Flint at all: −0.2 ms [−0.8, +0.4] with one job every 70 ms, −0.1 [−1.0, +0.9] with one every 25 ms. So shared memory bandwidth was not the cause; Core ML's own work is the likely one. The job was not the draft model itself, and the engine has changed since Sprint 4.
+
+
+The SSD itself ends at about 4.4 to 4.5 GB/s. The engine stays below that mainly because reading stops and starts again about three times per token.
+
+## With a second SSD
+
+**These numbers are emulated: no external drive was connected.** Its reads were given the time that published tests of such drives suggest; the reads from the internal SSD and the GPU work were real. The start was an earlier version of the engine at 23.8 ms per token, without the two memory savings, so the gain today would be smaller.
+
+| second drive | ms per token | |
+|---|---|---|
+| 1 GB/s (USB, 10 Gbit/s) | 22.0 | −1.8 [−2.3, −1.4] |
+| 3 GB/s (USB4, Thunderbolt 4) | 19.2 | −4.6 [−5.6, −3.7] |
+| 6 GB/s (Thunderbolt 5) | 17.6 | −6.2 [−7.4, −5.1] |
+
+The code is there (`engine/storage/io/mirror.py`), off and not connected to the chat. Every expert from the second drive is checked against a checksum before it is used, and the first fault switches the drive off for good.
 
 ## Not checked yet
 
