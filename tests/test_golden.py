@@ -132,8 +132,12 @@ CACHED = {
     "8gb-lean-speculative-compact": dict(budget_gb=8.3, policy="tinylfu", phase_mode="separate", packed=True, form="compact", prefetch="look-ahead",
                                          prefill_order="layer", prefill_ahead_min_tokens=129, draft="lean",
                                          decode=dict(gates=8, lean=True, warm_queue=True, decode_buffer_mb=1 << 20, decode_switch_us=20)),
-    "3gb-lean-speculative-compact": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, form="compact", prefetch="look-ahead",
-                                         prefill_order="layer", prefill_ahead_min_tokens=129, draft="lean",
+    # S6.8: everything the chat uses: also word vectors on the SSD and prompts in rows lent by the cache
+    "8gb-everything": dict(budget_gb=8.3, policy="tinylfu", phase_mode="separate", packed=True, form="compact", prefetch="look-ahead",
+                           prefill_order="layer", prefill_ahead_min_tokens=129, draft="lean", idle_memory=True,
+                           decode=dict(gates=8, lean=True, warm_queue=True, decode_buffer_mb=1 << 20, decode_switch_us=20)),
+    "3gb-everything": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, form="compact", prefetch="look-ahead",
+                                         prefill_order="layer", prefill_ahead_min_tokens=129, draft="lean", idle_memory=True,
                                          decode=dict(gates=8, lean=True, warm_queue=True, decode_buffer_mb=1 << 20, decode_switch_us=20)),
     "3gb-look-ahead-compact": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, form="compact", prefetch="look-ahead",
                                    prefill_order="layer", prefill_ahead_min_tokens=129),
@@ -187,10 +191,15 @@ def cached_engine(request, real_spec, real_manifest):
         from engine.traces.popularity import prefill_popularity
 
         kw |= dict(prefill_ahead_min_tokens=c["prefill_ahead_min_tokens"], prefill_hot=prefill_popularity())
-    cfg = CacheConfig(int(c["budget_gb"] * 1e9 // nb), 256, policy=c["policy"], phase_mode=c["phase_mode"],
+    idle = c.get("idle_memory", False)
+    if idle:
+        kw["word_vectors"] = 4096
+    cfg = CacheConfig(int(c["budget_gb"] * 1e9 // nb) + 512 * idle, 256, policy=c["policy"], phase_mode=c["phase_mode"],
                       prefetch_slots=16 if c["prefetch"] else 0)
     # nocache: reading through the OS file cache grows it by GBs next to a wired multi-GB pool (H2.1 saw swap grow here)
     eng = build_engine(real_spec, "cached", real_manifest, nocache=True, cache_cfg=cfg, prefetch_m=8, wait_mode="warm", **kw, **c.get("decode", {}))
+    if idle:
+        eng.prefiller.borrow(True)
     if c.get("scripted_budget"):
         from engine.runtime.budget import BudgetConfig, BudgetManager
 
@@ -213,6 +222,8 @@ def cached_engine(request, real_spec, real_manifest):
         try:
             eng.drafter = DFlashDrafter(eng.lm, dflash_path())
             eng.drafter = LeanDrafter(eng.drafter) if c["draft"] == "lean" else eng.drafter
+            if idle:
+                eng.lm.model.embed_tokens.pin([eng.drafter.cfg.mask_token_id])
         except FileNotFoundError:                       # huggingface_hub's LocalEntryNotFoundError is one
             close_engine(eng)
             pytest.skip("draft model not downloaded (incoai/Flint-DFlash2)")
@@ -257,7 +268,7 @@ def test_cached_matches_golden(cached_engine, meta, rid):
     errs = compare(g, result_to_arrays(out))
     assert not errs, errs
     rt = cached_engine.runtime
-    assert not rt.cache.pins and not rt.pending
+    assert not rt.cache.pins and not rt.pending and not rt.lent
     if c.get("draft") in ("dflash", "lean"):
         assert out.spec.accepted > 0
     if c.get("draft") == "lean":

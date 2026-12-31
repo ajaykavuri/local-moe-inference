@@ -40,6 +40,11 @@ def stop_key(a: dict, budget_gb: float, sampled: bool = False) -> str:
     return f"{a['kind']}|{budget_gb} GB|pf={a['pf']},w={a['w']}" + (",g" if a["g"] else "") + (",f" if a["f"] else "") + (",sampled" if sampled or a["t"] else "")
 
 
+def rule_for(rules: dict, a: dict, budget_gb: float, sampled: bool = False) -> dict | None:
+    """The drafting rule measured for this setup; without one for f=1, that of the same setup before it."""
+    return rules.get(stop_key(a, budget_gb, sampled)) or rules.get(stop_key(a | {"f": 0}, budget_gb, sampled))
+
+
 def tuned_policy_kw(policy: str, budget_gb: float) -> dict:
     """Policy parameters chosen on the VAL split by `python -m engine.cache.tune` for this budget."""
     t = json.loads((REPO_ROOT / "configs/cache_tuned.json").read_text())["budgets"]
@@ -70,14 +75,15 @@ class Arms:
         self.arms, self.budget = {a: parse(a) for a in arms}, budget_gb * 1e9
         store = open_experts(config, self.spec.path, form)
         self.nb = store.nbytes
-        smax = max(a["s"] for a in self.arms.values())
+        smax, near = max(a["s"] for a in self.arms.values()), any(a["pf"] == "early" for a in self.arms.values())
         self.eng = build_engine(self.spec, "cached", json.loads(manifest_path_from_config(config).read_text()), wait_mode=wait_mode, record_events=timeline,
                                 word_vectors=WORDS if any(a["v"] for a in self.arms.values()) else 0,
                                 store=store, prefill_hot=prefill_popularity(),
-                                predictor=EnginePredictor.load(ACTIVATION_MAPS) if ACTIVATION_MAPS.exists() else None, prefetch_m=6,
+                                predictor=EnginePredictor.load(ACTIVATION_MAPS) if near and ACTIVATION_MAPS.exists() else None, prefetch_m=6,
                                 cache_cfg=CacheConfig(int(self.budget // self.nb), 256, policy="tinylfu", phase_mode="separate", prefetch_slots=max(smax, 6),
                                                       policy_kw=tuned_policy_kw("tinylfu", budget_gb)))
         rt = self.eng.runtime
+        rt.from_x = True                                # both predictors look at the router's input; `near` may be missing
         self.near, self.look, self.ios = rt.predictor, None, {("fifo", 16, False): rt.io}
         if any(a["pf"] == "look" for a in self.arms.values()):
             self.look = LookaheadPredictor.load(LOOKAHEAD_MAPS, cuts=LOOK_CUTS[budget_gb], m=6, top_k=self.spec.top_k)
@@ -121,7 +127,9 @@ class Arms:
             self.drafters["stall"].piece_s = a.get("us", 160) * 1e-6
         extra = self.drafters[a["kind"]].nbytes if a["kind"] in self.drafters else 0
         if rt.look:
-            extra += self.look.nbytes - self.near.nbytes      # one layer ahead is in every arm; the second is paid for
+            extra += self.look.nbytes // 2                    # one layer ahead is in every arm; the second is paid for
+            if a["b"] and self.near is None:
+                extra -= self.look.nbytes // 2                # the maps for one layer ahead alone, which used to be in RAM as well
         if a["v"]:
             extra -= self.eng.lm.model.embed_tokens.saved     # the memory of the word vectors that stay on the SSD
         slots = int((self.budget - extra) // self.nb) - a["s"] + (2 * rt.E if a["b"] else 0)
@@ -173,7 +181,9 @@ class Arms:
         a = self.arms[arm]
         if not a["stop"]:
             return None
-        s = self.stoppers.get(stop_key(a, self.budget / 1e9, sampled)) or self.stoppers[stop_key(a | {"f": 0}, self.budget / 1e9, sampled)]
+        s = rule_for(self.stoppers, a, self.budget / 1e9, sampled)
+        if s is None:
+            raise KeyError(f"no drafting rule for {arm} at {self.budget / 1e9} GB (benchmarks/spec_calibrate.py)")
         return Stopper(s["cost_ms"], tuple(s["calib"]), a["k"], s["draft_ms"])
 
     def close(self):
@@ -242,6 +252,7 @@ class Runner:
             self.eng = self.drafter = None
 
 
+BEST = "dflash:k=7,stop=1,pf=look,w=1,g=8,f=1,v=1,b=1"    # the fastest setup, on AC power (docs/reports/sprint6_speed.md)
 GB = 10**9
 SIZES = {"large": 8.3, "small": 3.3}                    # GB for experts: the two sizes the cut-offs and the drafting costs were measured for
 FOOTPRINT = {"large": 11.5 * GB, "small": 6.5 * GB}     # the whole process while answering (docs/reports/gpu_handoff.md)
@@ -263,7 +274,7 @@ class FastEngine(Runner):
         self.probe, self.clock, self.auto = probe or SystemProbe(), clock, memory == "auto"
         self.size = choose_size(self.probe()["available"]) if self.auto else memory
         self.rules = json.loads(STOPPER.read_text())
-        drafting = drafting and not (sampled and self.size == "small" and not self._pays("dflash|3.3 GB|pf=look,w=1,g,sampled"))
+        drafting = drafting and not (sampled and self.size == "small" and not self._pays(parse(BEST), SIZES["small"], True))
         notes, kind, pf = [], "dflash:k=7,stop=1" if drafting else "plain", "pf=look,w=1"
         if drafting:
             try:
@@ -276,7 +287,7 @@ class FastEngine(Runner):
             notes.append("No tables for reading ahead, so answers are slower. To make them: python -m engine.traces.router_inputs, then "
                          "python -m engine.prefetch.activation_eval and python -m engine.prefetch.lookahead_eval")
         # (drafting?, on AC power?) -> setup
-        self.names = {(d, ac): f"{k}{',' if ':' in k else ':'}{pf}" + (",g=3" if ac else "") for d, k in ((True, kind), (False, "plain")) for ac in (True, False)}
+        self.names = {(d, ac): f"{k}{',' if ':' in k else ':'}{pf}{',g=8,f=1' if ac else ''},v=1,b=1" for d, k in ((True, kind), (False, "plain")) for ac in (True, False)}
         self.x = Arms(config, sorted(set(self.names.values())), SIZES[self.size], wait_mode="auto")
         super().__init__(self.x.eng, chunk=self.x.cfg["runtime"]["prefill_chunk"])
         self.notes, self.arm, self._swap, self._checked = notes, None, None, -1e18
@@ -287,13 +298,14 @@ class FastEngine(Runner):
         ac = on_ac_power()
         arm = self.names[True, ac]
         a = self.x.arms[arm]
-        if a["stop"] and not (self._pays(stop_key(a, SIZES[self.size], sampled)) and all(stop_key(a, gb, sampled) in self.rules for gb in SIZES.values())):
+        if a["stop"] and not (self._pays(a, SIZES[self.size], sampled) and all(rule_for(self.rules, a, gb, sampled) for gb in SIZES.values())):
             arm = self.names[False, ac]
         self._use(arm, sampled)
 
-    def _pays(self, key: str) -> bool:
+    def _pays(self, a: dict, gb: float, sampled: bool) -> bool:
         """Was drafting measured in this setup, and was it faster on held-out prompts?"""
-        return key in self.rules and self.rules[key].get("pays", True)
+        rule = rule_for(self.rules, a, gb, sampled)
+        return rule is not None and rule.get("pays", True)
 
     def _use(self, arm: str, sampled: bool) -> None:
         self.x.set(arm, SIZES[self.size])
