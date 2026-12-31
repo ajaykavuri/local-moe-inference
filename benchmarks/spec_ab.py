@@ -13,6 +13,8 @@ Arms: `<drafter>[:key=value,...]`, drafter plain (no drafting), dflash, copy, se
     r     threads reading from the SSD while decoding (early: 16, look: 2)
     w     1: the three cheaper waits (warm_queue, decode_buffer_mb, decode_switch_us)
     g     gates: layers queued on the GPU while it waits for the host inside a kernel (0: stop at every layer; 3)
+    f     1: the work between two passes shortened: gates served by a thread of their own (then g=8), readers with priority, output layer read once
+          for all tokens, leaner draft queued behind it (lean.py)
     s     slots for predicted reads (default: 2 * m * (k + 1), at most 64)
     k     most tokens drafted per pass (7)
     us    stall only: microseconds one piece of a draft is given (160)

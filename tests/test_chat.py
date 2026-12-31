@@ -385,6 +385,7 @@ class FakeArms:
         self.eng, self.pool = E, Pool
 
     set = lambda self, arm, gb: self.sets.append((arm, gb))
+    drafter = profiles.Arms.drafter
     stopper = lambda self, arm, sampled=False: type("S", (), {})() if self.arms[arm]["stop"] else None
 
 

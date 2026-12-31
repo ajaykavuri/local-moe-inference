@@ -16,12 +16,21 @@ can never scribble over another expert.
 
 from __future__ import annotations
 
+import ctypes
 import heapq
 import itertools
 import threading
 import time
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass
+
+
+def urgent_thread() -> None:
+    """Tell macOS that the GPU waits for what the calling thread does, so it is woken up first and runs on a fast core. No effect elsewhere."""
+    try:
+        ctypes.CDLL(None).pthread_set_qos_class_self_np(0x21, 0)            # QOS_CLASS_USER_INTERACTIVE
+    except AttributeError:
+        pass
 
 
 @dataclass
@@ -129,8 +138,10 @@ class PriorityIOPool(IOPool):
 
     DEMAND = (0,)
 
-    def __init__(self, store, dest: dict, *, workers: int = 3, queue_limit: int = 256):
+    def __init__(self, store, dest: dict, *, workers: int = 3, queue_limit: int = 256, urgent: bool = False):
+        """urgent: the readers get the highest scheduling class, see `urgent_thread`."""
         super().__init__(store, dest, workers=1, queue_limit=queue_limit)
+        self.urgent = urgent
         self._ex.shutdown(wait=True)            # replaced by the threads below
         self.workers = workers
         self._heap: list = []                   # (prio, sequence number, future, read arguments)
@@ -142,6 +153,8 @@ class PriorityIOPool(IOPool):
             t.start()
 
     def _work(self) -> None:
+        if self.urgent:
+            urgent_thread()
         while True:
             with self._cv:
                 while not self._heap:
