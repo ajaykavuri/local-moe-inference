@@ -7,7 +7,7 @@ Recursive Flint, `mlx-community/flint-mixed-3-4bit` @ `b1c3058` (17.8 GB) · Mac
 ## In short
 
 - Flint runs with about a third or two thirds of the memory it needs fully loaded, and gives **the same output bit for bit**.
-- With 3.3 GB for experts (about 6.5 GB for the whole process), a token takes 57 ms. With 8.3 GB (about 11.5 GB), it takes 31 ms. Fully loaded, it takes 14 ms and 17.4 GB. The first version that read every expert from the SSD took 567 ms.
+- With 3.3 GB for experts (about 6.5 GB for the whole process), a token takes 57 ms. With 8.3 GB (about 11.5 GB), it takes 31 ms. Fully loaded, it takes 14 ms and 18.7 GB. The first version that read every expert from the SSD took 567 ms.
 - Sprint 6 brings the 8.3 GB setup from 29.7 to 20.6 ms on a test bench. *Full model: not measured yet.*
 
 ## The research question
@@ -31,8 +31,8 @@ ms per token are medians unless noted. Rows from different sprints ran on differ
 
 | | question | result | report | raw data |
 |---|---|---|---|---|
-| E0 | everything in memory | 14 ms, 17.4 GB; needs a raised GPU memory limit and all other apps closed | [baseline](sprint1_baseline.md) | `sprint1/` |
-| E1 | every expert from the SSD, no cache | 567 ms, 2.0 GB | [baseline](sprint1_baseline.md) | `sprint1/` |
+| E0 | everything in memory | 14 ms, 18.7 GB; needs a raised GPU memory limit and all other apps closed | [baseline](sprint1_baseline.md) | `sprint1/` |
+| E1 | every expert from the SSD, no cache | 567 ms, 2.1 GB | [baseline](sprint1_baseline.md) | `sprint1/` |
 | E2 | LRU cache | 3.3 GB: 123 ms, 49% of experts found in RAM; 8.3 GB: 88 ms, 80% | [cache rules](sprint2_cache_policies.md) | `sprint2/` |
 | E3 | LRFU | 123 ms, 49% (3.3 GB): no difference beyond noise | [cache rules](sprint2_cache_policies.md) | `sprint2/` |
 | E4 | 2Q, TinyLFU | 120 and 119 ms, 50% and 52% (3.3 GB): within the drift between sessions | [cache rules](sprint2_cache_policies.md) | `sprint2/` |
