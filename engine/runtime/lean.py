@@ -6,6 +6,7 @@ Against `speculative.DFlashDrafter`, whose weights it uses:
     always about the right text. With drawn tokens it repeats the host's draw; if the two ever differ, the draft is simply made again.
   * What the drafter remembers of the conversation lies in one ring per layer that is written in place, together with the block being drafted.
     Nothing is concatenated or copied, however long the conversation is.
+  * With the word vectors on the SSD (word_vectors.py), a queued draft whose first word was not in RAM is worthless and made again: about one in ten.
   * It chooses among the first 65,536 entries of the vocabulary, which hold 97% of what Flint writes, and sorts them in small pieces. 99% of its
     drafts are the same."""
 
@@ -120,8 +121,16 @@ class LeanDrafter(DFlashDrafter):
         o = mx.fast.scaled_dot_product_attention(q, self.K[i][:, :, :n], self.V[i][:, :, :n], scale=a.scale, mask=mask)
         return a.o_proj(o.transpose(0, 2, 1, 3).reshape(1, B, -1))
 
-    def _graph(self, last, hidden, count):
-        """Lazy tokens and probabilities after `last`. hidden: new states (or None), of which only the first `count` belong to the conversation."""
+    def _embed(self, last, lazy: bool):
+        """The block's word vectors: `last`, then the mask token."""
+        m = self.m
+        table, ids = m.embed_tokens, mx.concatenate([last.reshape(1, 1).astype(mx.int32), self.masks], axis=1)
+        x = table.lazy(ids) if lazy and hasattr(table, "lazy") else table(ids)      # word_vectors.py: most rows are on the SSD
+        return x * m.embed_scale * m.config.input_embedding_scale
+
+    def _graph(self, last, hidden, count, lazy: bool = False):
+        """Lazy tokens and probabilities after `last`. hidden: new states (or None), of which only the first `count` belong to the conversation.
+        lazy: the host does not know `last` yet."""
         m, S = self.m, 0 if hidden is None else hidden.shape[1]
         base, ctx, writes = self.n, None, []
         if S:
@@ -137,7 +146,7 @@ class LeanDrafter(DFlashDrafter):
         used = min(len(self.at), base + S - self.first)
         at = mx.array(self.at[:used].astype(np.int32))
         mask = mx.concatenate([mx.ones((self.block,), mx.bool_), (at >= end - self.window) & (at < end)])[None, None, None]
-        x = m._embed_input_tokens(mx.concatenate([last.reshape(1, 1).astype(mx.int32), self.masks], axis=1))
+        x = self._embed(last, lazy)
         for i in range(len(m.layers)):
             y, k = self.before[i](x)
             x = self.after[i](x, self._attend(i, y, ctx, base, end, writes, mask), k)
@@ -155,13 +164,16 @@ class LeanDrafter(DFlashDrafter):
             return                                      # the last pass was not drafted for: its states come first
         right = mx.cumprod((chosen[:-1].astype(mx.int32) == mx.array(list(drafts), mx.int32)).astype(mx.int32)).sum() if len(drafts) else mx.array(0)
         last = chosen[right]
-        out = (last, *self._graph(last, hidden, right + 1))
+        out = (last, *self._graph(last, hidden, right + 1, lazy=True))
         mx.async_eval(*out, *self.K, *self.V)
         self.queued = out
 
     def propose(self, last, k):
         out, self.queued = self.queued, None
-        if out is None or int(out[0]) != int(last):
+        table = self.m.embed_tokens
+        if out is not None:
+            mx.eval(out)                                # before anything changes the table of word vectors it may still read
+        if out is None or int(out[0]) != int(last) or (hasattr(table, "resident") and not table.resident(last)):
             hidden, self.pending = self.pending, None
             skip = max(0, (0 if hidden is None else hidden.shape[1]) - self.window)
             if skip:                                    # older than anything it can see

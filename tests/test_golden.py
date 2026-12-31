@@ -128,6 +128,15 @@ CACHED = {
                                         decode=dict(gates=8, lean=True, warm_queue=True, decode_buffer_mb=1 << 20, decode_switch_us=20)),
     "3gb-lean-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="look-ahead", prefill_order="layer",
                             prefill_ahead_min_tokens=129, decode=dict(gates=8, lean=True, warm_queue=True, decode_buffer_mb=1 << 20, decode_switch_us=20)),
+    # S6.2: compact experts (storage/packer/compact.py) and their own multiply, at both chat sizes, and with MLX's kernels in the one path that never uses gates
+    "8gb-lean-speculative-compact": dict(budget_gb=8.3, policy="tinylfu", phase_mode="separate", packed=True, form="compact", prefetch="look-ahead",
+                                         prefill_order="layer", prefill_ahead_min_tokens=129, draft="lean",
+                                         decode=dict(gates=8, lean=True, warm_queue=True, decode_buffer_mb=1 << 20, decode_switch_us=20)),
+    "3gb-lean-speculative-compact": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, form="compact", prefetch="look-ahead",
+                                         prefill_order="layer", prefill_ahead_min_tokens=129, draft="lean",
+                                         decode=dict(gates=8, lean=True, warm_queue=True, decode_buffer_mb=1 << 20, decode_switch_us=20)),
+    "3gb-look-ahead-compact": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, form="compact", prefetch="look-ahead",
+                                   prefill_order="layer", prefill_ahead_min_tokens=129),
     # Sprint 4: rolling speculation with every decode-loop option on; at this size guesses are both right and wrong within a token
     "3gb-rolling-speculation-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="activation",
                                            prefill_order="layer", prefill_ahead_min_tokens=129,
@@ -144,16 +153,18 @@ def cached_engine(request, real_spec, real_manifest):
     from benchmarks.run import trained_predictor
     from engine.cache.manager import CacheConfig
     from engine.runtime.engine import build_engine, close_engine
-    from engine.storage.packer.pack import PackedStore, default_out
+    from engine.storage.packer.compact import compact_out, open_experts
+    from engine.storage.packer.pack import default_out
 
     c = CACHED[request.param]
     nb = real_spec.expert_nbytes(real_spec.moe_layers[0])
     kw = {}
     if c["packed"]:
-        d = default_out(CONFIG)
-        if not (d / "manifest.json").exists():
-            pytest.skip("packed store not built (python -m engine.storage.packer.pack)")
-        kw["store"] = PackedStore(d, ckpt_path=real_spec.path, nocache=True)
+        form = c.get("form", "packed")
+        if not ((compact_out if form == "compact" else default_out)(CONFIG) / "manifest.json").exists():
+            pytest.skip(f"expert files not built (python -m engine.storage.packer.{'compact' if form == 'compact' else 'pack'})")
+        kw["store"] = open_experts(CONFIG, real_spec.path, form)
+        nb = kw["store"].nbytes
     if c["prefetch"] == "activation":
         from engine.runtime.profiles import ACTIVATION_MAPS
         from engine.prefetch.activation import EnginePredictor

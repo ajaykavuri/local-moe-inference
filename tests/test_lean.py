@@ -236,6 +236,42 @@ def test_whole_lean_setup(tiny_spec, tiny_manifest, refs, look, sampled):  # noq
 
 
 @pytest.mark.synthetic
+@pytest.mark.parametrize("rows", [12, 60])
+def test_lean_setup_with_word_vectors_on_the_ssd(tiny_spec, tiny_manifest, refs, look, rows):  # noqa: F811
+    """Queued drafts look their first word up on the GPU. Drafts are those of the full table, whether the word was in RAM or not, and the output is right."""
+    from engine.cache.manager import CacheConfig
+    from engine.runtime.engine import build_engine
+    from engine.runtime.gated import GatedDecode
+
+    out = []
+    for words in (0, rows):
+        e = build_engine(tiny_spec, "cached", tiny_manifest, cache_cfg=CacheConfig(30, 32, policy="lru", phase_mode="separate", prefetch_slots=24), word_vectors=words,
+                         lookahead=look((0.0, 0.0)), **FAST)
+        e.gates = GatedDecode(e.runtime, lead=8, threaded=True)
+        d, drafts, redone = LeanDrafter(TinyDFlash(e.lm), None), [], 0
+        if words:
+            e.lm.model.embed_tokens.pin([3])                    # the mask token
+        propose, graph = d.propose, d._graph
+
+        def count(*a, **kw):
+            nonlocal redone
+            redone += not kw.get("lazy", False)
+            return graph(*a, **kw)
+
+        d._graph, d.propose = count, lambda last, k: drafts.append(propose(last, k)) or drafts[-1]
+        try:
+            for p, ref in zip(PROMPTS[:8], refs):
+                _same_logits(generate_speculative(e, p, NEW_TOKENS, d, k=5, prefill_chunk=CHUNK, lean=True), ref)
+        finally:
+            d.close()
+            close_engine(e)
+        out.append((drafts, redone))
+    (a, first), (b, again) = out
+    assert len(a) == len(b) and np.mean([x == y for (x, _), (y, _) in zip(a, b)]) > 0.95        # random weights have near-ties
+    assert again > first + 5
+
+
+@pytest.mark.synthetic
 def test_errors_and_interrupts_leave_nothing_behind(tiny_spec, tiny_manifest, refs):
     """A failing read raises in the serving thread, an interrupt in the calling one: both reach the caller at once, and the next answer is right."""
     import time

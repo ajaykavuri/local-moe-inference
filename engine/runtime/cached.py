@@ -24,6 +24,7 @@ GPU to have finished all earlier layers, including every kernel that read those 
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
 from dataclasses import dataclass, field
 
@@ -124,6 +125,30 @@ class SlotPool:
             self.nbytes = self.expert_nbytes * self.n_slots
 
 
+class PoolWindow:
+    """The rows after the cache's own, lent to a prompt (CacheRuntime.lend), with the interface of a pool of their own."""
+
+    def __init__(self, rt, n_slots: int):
+        self.rt, self.n_slots, self.nbytes, self.host = rt, n_slots, 0, {}       # the memory belongs to the cache
+        self.roles, self.expert_nbytes = rt.pool.roles, rt.pool.expert_nbytes
+
+    def load(self, n_slots: int | None = None) -> None:
+        if n_slots not in (None, self.n_slots) or not self.rt.lent:
+            raise RuntimeError("the window has one size and is there only while the cache lends it")
+        self.lo = self.rt.cfg.total_slots
+        self.host.update({r: h[self.lo : self.lo + self.n_slots] for r, h in self.rt.pool.host.items()})
+
+    def unload(self) -> int:
+        self.host.update(dict.fromkeys(self.host))
+        return 0
+
+    def tensor(self, role: str) -> mx.array:
+        return self.rt.pool.tensor(role)[self.lo : self.lo + self.n_slots]
+
+    def stack(self, lo: int, hi: int) -> dict:
+        return self.rt.pool.stack(self.lo + lo, self.lo + hi)
+
+
 def make_pool(store, n_slots: int) -> SlotPool:
     from engine.storage.packer.compact import CompactStore
 
@@ -209,6 +234,7 @@ class CacheRuntime:
         self.wait_mode = wait_mode
         self.warm_queue = warm_queue
         self.gated = False                       # inside a gated pass (gated.py): the GPU spins at a gate and stays awake by itself
+        self.lent = 0                            # rows of the pool that a prompt is using, see `lend`
         self.filler = None                       # callable: useful GPU work for the stalls, instead of throwaway kernels; see `wait`
         self.guess: dict[int, list[int]] = {}    # MoE position -> the top_k experts last predicted for it (branch.py's gate)
         self._resolve_wait_mode()
@@ -296,6 +322,8 @@ class CacheRuntime:
         experts that stay are re-read from SSD (~0.2 s per GB kept), so memory never holds two pools. Waits for every read first, so no read writes into a slot that moves. Waiting for the GPU is
         defensive: today's callers resize right after a token or a request was fully evaluated, and MLX keeps a replaced tensor alive
         while a queued kernel still uses it (a test that drops the wait cannot tell, which is why this says so here)."""
+        if self.lent:
+            raise RuntimeError("the pool cannot change its size while a prompt uses some of its rows")
         t0 = time.perf_counter_ns()
         mx.synchronize()
         self._drain()
@@ -314,6 +342,31 @@ class CacheRuntime:
         self.stats.restore_reads += restored
         self.stats.resize_ns += dt
         return {"old_slots": old, "new_slots": capacity_slots, "kept": len(keep), "restored": restored, "ms": dt / 1e6}
+
+    def lend(self, n: int) -> None:
+        """Give the last n rows of the pool to a prompt: the n least useful experts go, and those that stay move out of the way (at most n copies
+        in RAM). Between two requests only, when no kernel and no read uses the pool. The memory of the prompt buffers is otherwise idle while
+        tokens are generated."""
+        if self.lent or n > self.cfg.capacity_slots:
+            raise RuntimeError(f"cannot lend {n} rows: {self.lent} are lent already, the cache has {self.cfg.capacity_slots}")
+        self._drain()
+        self.cache.release()
+        moves = list(self.cache.resize(self.cfg.capacity_slots - n, renumber=False).items())
+        self.lent = n
+
+        def copy(part):
+            for old, new in part:
+                for h in self.pool.host.values():
+                    h[new] = h[old]
+
+        with ThreadPoolExecutor(4) as ex:
+            list(ex.map(copy, [moves[i::4] for i in range(4)]))
+
+    def take_back(self) -> None:
+        """The prompt is done with the rows. They are free again; nothing has to be moved."""
+        if self.lent:
+            n, self.lent = self.lent, 0
+            self.cache.resize(self.cfg.capacity_slots + n)
 
     # ------------------------------------------------------------------ prefetch bookkeeping
     def _finish_prefetch(self, k, fut, ok):

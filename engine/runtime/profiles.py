@@ -12,6 +12,7 @@ from engine.common.sysinfo import REPO_ROOT, on_ac_power
 
 ACTIVATION_MAPS = REPO_ROOT / "runs/activation_maps.npz"        # written by engine.prefetch.activation_eval
 LOOKAHEAD_MAPS = REPO_ROOT / "runs/lookahead_maps.npz"          # written by engine.prefetch.lookahead_eval
+WORDS = 4096                                            # word vectors kept in RAM by arms with v=1
 LOOK_CUTS = {3.3: (0.4, 0.6), 8.3: (0.3, 0.4)}          # chosen on validation
 STOPPER = REPO_ROOT / "configs/spec_stopper.json"
 DFLASH = ("incoai/Flint-DFlash2", "39b0a7f7a12a14461b9eac8d90a9fcec24168889")
@@ -27,7 +28,7 @@ def parse(arm: str) -> dict:
     kind, _, rest = {"none": "plain", "early-6": "plain:pf=early"}.get(arm, arm).partition(":")
     given = {k: v if k == "pf" else float(v) if "." in v else int(v) for k, v in (x.split("=") for x in rest.split(",") if x)}
     pf = given.get("pf", "none")
-    o = {"kind": kind, "pf": pf, "k": 0 if kind == "plain" else 7, "m": 0 if pf == "none" else 6, "r": 2 if pf == "look" else 16, "w": 0, "h": 0, "g": 0, "f": 0, "stop": 0, "t": 0}
+    o = {"kind": kind, "pf": pf, "k": 0 if kind == "plain" else 7, "m": 0 if pf == "none" else 6, "r": 2 if pf == "look" else 16, "w": 0, "h": 0, "g": 0, "f": 0, "v": 0, "b": 0, "stop": 0, "t": 0}
     if kind not in ("plain", "dflash", "copy", "self", "stall") or pf not in ("none", "early", "look") or set(given) - set(o) - {"s", "us"} or (pf == "none" and "m" in given):
         raise ValueError(f"bad arm {arm!r}")
     o |= given
@@ -71,6 +72,7 @@ class Arms:
         self.nb = store.nbytes
         smax = max(a["s"] for a in self.arms.values())
         self.eng = build_engine(self.spec, "cached", json.loads(manifest_path_from_config(config).read_text()), wait_mode=wait_mode, record_events=timeline,
+                                word_vectors=WORDS if any(a["v"] for a in self.arms.values()) else 0,
                                 store=store, prefill_hot=prefill_popularity(),
                                 predictor=EnginePredictor.load(ACTIVATION_MAPS) if ACTIVATION_MAPS.exists() else None, prefetch_m=6,
                                 cache_cfg=CacheConfig(int(self.budget // self.nb), 256, policy="tinylfu", phase_mode="separate", prefetch_slots=max(smax, 6),
@@ -89,6 +91,8 @@ class Arms:
             if a["kind"] == "dflash" and "dflash" not in self.drafters:
                 self.drafters["dflash"] = DFlashDrafter(self.eng.lm, dflash_path(), bits=bits or None)
                 self.drafters["lean"] = LeanDrafter(self.drafters["dflash"])
+                if hasattr(self.eng.lm.model.embed_tokens, "pin"):
+                    self.eng.lm.model.embed_tokens.pin([self.drafters["dflash"].cfg.mask_token_id])
             elif a["kind"] == "copy":
                 self.drafters["copy"] = CopyDrafter()
             elif a["kind"] == "self":
@@ -118,7 +122,10 @@ class Arms:
         extra = self.drafters[a["kind"]].nbytes if a["kind"] in self.drafters else 0
         if rt.look:
             extra += self.look.nbytes - self.near.nbytes      # one layer ahead is in every arm; the second is paid for
-        slots = int((self.budget - extra) // self.nb) - a["s"]
+        if a["v"]:
+            extra -= self.eng.lm.model.embed_tokens.saved     # the memory of the word vectors that stay on the SSD
+        slots = int((self.budget - extra) // self.nb) - a["s"] + (2 * rt.E if a["b"] else 0)
+        self.eng.prefiller.borrow(bool(a["b"]))               # before the pool grows into the memory of the prompt buffers
         if slots != rt.cfg.capacity_slots:
             rt.resize(slots)
         return slots

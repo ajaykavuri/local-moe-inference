@@ -634,7 +634,7 @@ def speculative_steps(eng, prompt_ids, max_new_tokens: int, drafter: Drafter, *,
     def look(h) -> tuple:
         """Lazy: the logits [T, vocabulary] after each row of h, and what the host needs to choose the tokens."""
         x = h.astype(mx.float32)
-        lg = rows_once(lm.lm_head, x[0]) if lean and eng.rows_once and x.shape[1] > 1 else lm.lm_head(x)[0]
+        lg = rows_once(lm.lm_head, x[0]) if lean and eng.rows_once else lm.lm_head(x)[0]
         if sampling is None:
             return lg, mx.argmax(lg, axis=-1)
         if not width:

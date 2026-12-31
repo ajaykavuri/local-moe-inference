@@ -15,6 +15,9 @@ Arms: `<drafter>[:key=value,...]`, drafter plain (no drafting), dflash, copy, se
     g     gates: layers queued on the GPU while it waits for the host inside a kernel (0: stop at every layer; 3)
     f     1: the work between two passes shortened: gates served by a thread of their own (then g=8), readers with priority, output layer read once
           for all tokens, leaner draft queued behind it (lean.py)
+    v     1: most of Flint's word vectors stay on the SSD (word_vectors.py) and their 0.3 GB go to the expert cache. The other arms of such a run
+          use the same table but do not get the memory
+    b     1: prompts are read into rows lent by the expert cache, which is 512 experts larger for it (prefill.LayerMajorPrefill.borrow)
     s     slots for predicted reads (default: 2 * m * (k + 1), at most 64)
     k     most tokens drafted per pass (7)
     us    stall only: microseconds one piece of a draft is given (160)

@@ -350,12 +350,13 @@ class SlotCache:
         self.inflight.discard(self.key(layer, expert))
 
     # ------------------------------------------------------------------ adaptive budget (Sprint 3 item 4)
-    def resize(self, capacity: int) -> dict[int, int]:
+    def resize(self, capacity: int, *, renumber: bool = True) -> dict[int, int]:
         """Make the persistent cache `capacity` slots big, at a point where nothing is pinned and no prefetch is in flight.
 
         Growing adds free slot numbers after the current ones; every expert keeps its slot. Shrinking evicts the policy's victims
         until the cache fits, empties the ring and the prefetch FIFO, and renumbers the experts that stay to slots 0, 1, ... so the
-        caller can allocate a smaller pool. Returns {old slot: new slot} of every expert that stays. Global allocation only."""
+        caller can allocate a smaller pool. Returns {old slot: new slot} of every expert that stays. Global allocation only.
+        renumber=False: only the experts in the slots that go away move, into free ones, and only they are returned."""
         if self.cfg.allocation != "global":
             raise ValueError("resizing needs allocation='global'")
         if self.pins or self.inflight:
@@ -374,11 +375,18 @@ class SlotCache:
                 evicted += 1
             for k in list(self.ring) + list(self.pf):
                 self._drop(k, "budget")
-            keep = {}
-            for k, (region, slot) in sorted(self.where.items(), key=lambda kv: kv[1][1]):
-                keep[slot] = len(keep)
-                self.where[k] = (region, keep[slot])
-            self.free = list(range(capacity + self.cfg.ring_slots + self.cfg.prefetch_slots - 1, len(keep) - 1, -1))
+            keep, total = {}, capacity + self.cfg.ring_slots + self.cfg.prefetch_slots
+            if renumber:
+                for k, (region, slot) in sorted(self.where.items(), key=lambda kv: kv[1][1]):
+                    keep[slot] = len(keep)
+                    self.where[k] = (region, keep[slot])
+                self.free = list(range(total - 1, len(keep) - 1, -1))
+            else:
+                self.free = sorted(set(range(total)) - {slot for _, slot in self.where.values()}, reverse=True)
+                for k, (region, slot) in list(self.where.items()):
+                    if slot >= total:
+                        keep[slot] = self.free.pop()
+                        self.where[k] = (region, keep[slot])
             self.cancelled.clear()
             self._ev("budget_evict", -1, evicted)
         self.cfg.capacity_slots = capacity

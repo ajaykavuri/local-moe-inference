@@ -59,7 +59,7 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
                  prefill_order: str | None = None, prefill_hot=None, prefill_ahead_min_tokens: int | None = None,
                  kv=None, prefetch_early: bool | None = None, lookahead=None, lookahead_readers: int = 2,
                  speculate: str | None = None, warm_queue: bool = False, decode_buffer_mb: int | None = None,
-                 decode_switch_us: float | None = None, gates: int = 0, lean: bool = False) -> Engine:
+                 decode_switch_us: float | None = None, gates: int = 0, lean: bool = False, word_vectors: int = 0) -> Engine:
     """mlx_cache_limit: cap on MLX's freed-buffer cache in offload modes. Slot tensors have a
     different size on nearly every call, so uncapped the allocator cache grows ~0.25 GB per MoE
     layer during prefill (measured: 8 GiB by layer 28 of one 512-token chunk); 512 MiB keeps a
@@ -72,6 +72,8 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
     gates: how many layers to queue on the GPU behind gates while decoding (3 is best; 0: off), see engine/runtime/gated.py. Same outputs.
     lean: the gates are served by a thread of their own, and it and the readers get priority (gated.py). Queue about 8 layers then.
     warm_queue: see CacheRuntime.wait.
+    word_vectors: keep only this many rows of the input embedding in RAM and read the others from the SSD (4,096 is a good number; 0: all in
+    RAM), see engine/runtime/word_vectors.py. Same outputs. The caller gives the freed memory to the cache.
     decode_buffer_mb: MLX commits a command buffer once the tensors it uses exceed 50 MB. It counts whole tensors, so every kernel that
     reads the multi-GB expert pool forces a commit of its own. A large value lets decode steps batch them. Applies to decode only.
     decode_switch_us: the read threads are Python threads: a queued read starts only when the main thread lets go of the GIL, which it
@@ -147,6 +149,10 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
                 # Replacing the module drops the lazily-loaded stacked expert arrays unread.
                 block.switch_mlp = OffloadedSwitchGLU(l, eng.residency, spec.num_experts, cfg["hidden_size"],
                                                       cfg["moe_intermediate_size"], quant, eng.phase)
+    if word_vectors:
+        from engine.runtime.word_vectors import install
+
+        install(lm, spec, rows=word_vectors)
     _materialize_by_shard(lm, spec)
     eng.load_s = time.perf_counter() - t0
     return eng
