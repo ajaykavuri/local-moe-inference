@@ -153,6 +153,9 @@ class SlotCache:
         c["cache"] = sum(1 for r, _ in self.where.values() if r == "cache")
         return c
 
+    def ring_pinned(self) -> int:
+        return sum(k in self.pins for k in self.ring)
+
     def _pinned(self):
         return self.pins
 

@@ -115,6 +115,55 @@ def test_our_multiply_agrees_with_mlx():
     assert not rc.agrees(((128, 4), (128, 4), (256, 2)))         # shorter rows: MLX has another kernel
 
 
+def _overwritten(rng, layers: int = 24) -> int:
+    """A queue of layers, each behind a gate and each using the slot of the one before, which the host overwrites just before it opens the gate.
+    How many layers computed with something else than the new bytes."""
+    from engine.runtime.gated import _GATE, _PUBLISH, FLAG, IDS, OPEN, SLOTS, WORDS
+
+    n, shapes = 9, {"gate_proj": (512, 32), "up_proj": (512, 32), "down_proj": (2048, 8)}
+    parts, tables = {}, {p: mx.zeros((8,), mx.uint32) for p in PROJ}
+    for p, (R, G) in shapes.items():
+        parts |= {f"{p}.weight": mx.zeros((n, R, G * 6), mx.uint32), f"{p}.words": mx.full((n, R, G), 16_550 - BASE, mx.uint16), f"{p}.first": mx.zeros((n,), mx.uint32)}
+    ctl = mx.zeros((layers * WORDS,), mx.uint32)
+    x, share, ids = mx.array(rng.normal(size=(1, 1, 2048)).astype(np.float32)).astype(mx.bfloat16), mx.ones((1, 1, 1)), mx.zeros((1,), mx.uint32)
+    mx.eval(parts, tables, ctl, x, share, ids)
+    w, c, host = rc.CompactWeights(parts, tables, True), np.asarray(ctl).reshape(layers, WORDS), {p: np.asarray(parts[f"{p}.weight"]) for p in PROJ}
+    new = [{p: rng.integers(0, 2**32, host[p].shape[1:], dtype=np.uint32) for p in PROJ} for _ in range(layers)]
+    ys, dep = [], ids
+    for j in range(layers):
+        done = _PUBLISH[False](inputs=[dep, ctl, mx.array([j * WORDS + IDS, 1, 0], mx.uint32)], grid=(1, 1, 1), threadgroup=(1, 1, 1), output_shapes=[(1,)], output_dtypes=[mx.uint32])[0]
+        slot = _GATE(inputs=[done, ctl, mx.array([j * WORDS, 1, 1, 4_000_000], mx.uint32)], grid=(1, 1, 1), threadgroup=(1, 1, 1), output_shapes=[(1,)], output_dtypes=[mx.uint32])[0]
+        ys.append(w.mixed(x, slot.reshape(1, 1, 1), share))
+        dep = ids + (ys[-1][0, 0, :1] != ys[-1][0, 0, :1]).astype(mx.uint32) * 0
+    with mx.config.scoped_update(MLX_MAX_MB_PER_BUFFER=1 << 20, MLX_MAX_OPS_PER_BUFFER=1 << 20):
+        mx.async_eval(ys)
+    for j in range(layers):
+        while c[j, FLAG] != 1:
+            pass
+        for p in PROJ:
+            host[p][0] = new[j][p]
+        c[j, SLOTS], c[j, OPEN] = 1 << 16, 1
+    mx.eval(ys)
+    wrong = 0
+    for j in range(layers):
+        fresh = rc.CompactWeights({k: mx.array(np.broadcast_to(new[j][k[:-7]], (n, *new[j][k[:-7]].shape))) if k.endswith("weight") else v for k, v in parts.items()}, tables, True)
+        wrong += not mx.array_equal(fresh.mixed(x, mx.zeros((1, 1, 1), mx.uint32), share).view(mx.uint16), ys[j].view(mx.uint16)).item()
+    return wrong
+
+
+@pytest.mark.synthetic
+def test_no_old_bytes_from_an_overwritten_slot(monkeypatch):
+    """Through ordinary pointers the GPU sometimes still finds the expert that was there before."""
+    assert sum(_overwritten(np.random.default_rng(i)) for i in range(12)) == 0
+    monkeypatch.setattr(rc, "COHERENT", rc.ORDINARY)
+    rc._kernels.cache_clear()
+    try:
+        assert sum(_overwritten(np.random.default_rng(i)) for i in range(12)) > 0, "ordinary pointers are safe with this macOS: the coherent ones may be unnecessary"
+    finally:
+        monkeypatch.undo()
+        rc._kernels.cache_clear()
+
+
 @pytest.mark.synthetic
 @pytest.mark.parametrize("own", [True, False])
 @pytest.mark.parametrize("slots", [8, 40])

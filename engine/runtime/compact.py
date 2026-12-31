@@ -5,6 +5,9 @@ number goes through the same float operations in the same order, but they take 1
   * each scale and bias is built from its word while the weights are read;
   * the weights are read as 16-bit words, not bytes. A field then counts more by a power of two, which is taken out of x: no rounding changes;
   * gate and up projection share one kernel, which also applies the activation; the down projection of a token's experts and their weighted sum share another.
+The weights are read through system-coherent pointers (SSD in the source below). A slot may be overwritten soon after a kernel has used it, and through ordinary
+pointers the next kernel behind a gate can still get the OLD bytes from the GPU's caches (tests/test_compact.py shows it). Metal does not document this.
+
 Prompts use the sorted path of `gather_qmm`, a different kernel, so for them scales and biases are written out first. `agrees` compares our kernels with the
 installed MLX; if it ever says no, everything takes that way."""
 
@@ -16,8 +19,10 @@ import mlx.core as mx
 import numpy as np
 
 from engine.runtime.cached import SlotPool
+from engine.runtime.gated import _HEADER
 from engine.storage.packer.compact import BASE, PROJ, TABLE_MAX, encode
 
+COHERENT, ORDINARY = (_HEADER + f"#define SSD const {q}device\n" for q in ("coherent(system) ", ""))
 _UNPACK = f"""
 constant float TIMES[7] = {{-4.0f, -5.0f, -5.0f, -5.0f, -3.0f, -3.0f, -3.0f}};
 constant int STEPS[7] = {{0, -1, 0, 1, -1, 0, 1}};
@@ -40,8 +45,8 @@ inline float load_x(const device bfloat* x, thread float* t) {
   t[13] = x[11] / 2.0f; t[14] = x[12] / 16.0f; t[15] = x[13] / 128.0f; t[16] = x[14] / 1024.0f; t[17] = x[15] / 8192.0f;
   return s;
 }
-inline float dot3(const device uchar* bytes, const thread float* t, float scale, float bias, float sum) {
-  const device ushort* w = (const device ushort*)bytes;
+inline float dot3(SSD uchar* bytes, const thread float* t, float scale, float bias, float sum) {
+  SSD ushort* w = (SSD ushort*)bytes;
   const uint a = w[0], b = w[1], c = w[2];
   float r = 0;
   r += float(a & 0x0007) * t[0]; r += float(a & 0x0038) * t[1]; r += float(a & 0x00c0) * t[2]; r += float(a & 0x0100) * t[2];
@@ -63,13 +68,17 @@ _START = """
 _MULTIPLY = _START + """
   const uint pair = threadgroup_position_in_grid.z, slot = idx[pair];
   const size_t row = size_t(slot) * R + row0;
+  SSD uchar* wp = (SSD uchar*)w + row * WB + lid * 6;
+  SSD ushort* gp = (SSD ushort*)words + row * G + lid / 4;
+  const device bfloat* xp = x + size_t(pair / K) * C + lid * 16;
+  const uint from = ((SSD uint*)first)[slot];
   float res[RPS] = {0};
-  for (int k = 0; k < C; k += 512) {
-    float sum = load_x(x + size_t(pair / K) * C + k + lid * 16, xt);
+  for (int k = 0; k < C; k += 512, wp += 192, gp += 8, xp += 512) {
+    float sum = load_x(xp, xt);
     for (int r = 0; r < RPS; r++) {
       float s, b;
-      unpack(words[(row + r) * G + k / 64 + lid / 4], table, first[slot], s, b);
-      res[r] += dot3((const device uchar*)w + (row + r) * WB + k * 3 / 8 + lid * 6, xt, s, b, sum);
+      unpack(gp[r * G], table, from, s, b);
+      res[r] += dot3(wp + r * WB, xt, s, b, sum);
     }
   }
   for (int r = 0; r < RPS; r++) { float v = simd_sum(res[r]); if (lid == 0) y[size_t(pair) * R + row0 + r] = static_cast<bfloat>(v); }
@@ -78,16 +87,21 @@ _MULTIPLY = _START + """
 _GLU = _START + """
   const uint pair = threadgroup_position_in_grid.z, slot = idx[pair];
   const size_t row = size_t(slot) * R + row0;
+  SSD uchar* wp = (SSD uchar*)w + row * WB + lid * 6;
+  SSD uchar* up_wp = (SSD uchar*)up_w + row * WB + lid * 6;
+  SSD ushort* gp = (SSD ushort*)words + row * G + lid / 4;
+  SSD ushort* up_gp = (SSD ushort*)up_words + row * G + lid / 4;
+  const device bfloat* xp = x + size_t(pair / K) * C + lid * 16;
+  const uint from = ((SSD uint*)first)[slot], up_from = ((SSD uint*)up_first)[slot];
   float gate[RPS] = {0}, up[RPS] = {0};
-  for (int k = 0; k < C; k += 512) {
-    float sum = load_x(x + size_t(pair / K) * C + k + lid * 16, xt);
+  for (int k = 0; k < C; k += 512, wp += 192, up_wp += 192, gp += 8, up_gp += 8, xp += 512) {
+    float sum = load_x(xp, xt);
     for (int r = 0; r < RPS; r++) {
-      const size_t g = (row + r) * G + k / 64 + lid / 4, at = (row + r) * WB + k * 3 / 8 + lid * 6;
       float s, b;
-      unpack(words[g], table, first[slot], s, b);
-      gate[r] += dot3((const device uchar*)w + at, xt, s, b, sum);
-      unpack(up_words[g], up_table, up_first[slot], s, b);
-      up[r] += dot3((const device uchar*)up_w + at, xt, s, b, sum);
+      unpack(gp[r * G], table, from, s, b);
+      gate[r] += dot3(wp + r * WB, xt, s, b, sum);
+      unpack(up_gp[r * G], up_table, up_from, s, b);
+      up[r] += dot3(up_wp + r * WB, xt, s, b, sum);
     }
   }
   for (int r = 0; r < RPS; r++) {
@@ -110,13 +124,17 @@ _DOWN = """
   for (uint e = 0; e < K; e++) {
     const uint pair = token * K + e, slot = idx[pair];
     const size_t row = size_t(slot) * R + row0;
+    SSD uchar* wp = (SSD uchar*)w + row * WB + lid * 6;
+    SSD ushort* gp = (SSD ushort*)words + row * G + lid / 4;
+    const device bfloat* xp = x + size_t(pair) * C + lid * 16;
+    const uint from = ((SSD uint*)first)[slot];
     float res[RPS] = {0};
-    for (int k = 0; k < C; k += 512) {
-      float sum = load_x(x + size_t(pair) * C + k + lid * 16, xt);
+    for (int k = 0; k < C; k += 512, wp += 192, gp += 8, xp += 512) {
+      float sum = load_x(xp, xt);
       for (int r = 0; r < RPS; r++) {
         float s, b;
-        unpack(words[(row + r) * G + k / 64 + lid / 4], table, first[slot], s, b);
-        res[r] += dot3((const device uchar*)w + (row + r) * WB + k * 3 / 8 + lid * 6, xt, s, b, sum);
+        unpack(gp[r * G], table, from, s, b);
+        res[r] += dot3(wp + r * WB, xt, s, b, sum);
       }
     }
     for (int r = 0; r < RPS; r++) {
@@ -138,7 +156,7 @@ _EXPAND = """
 @cache
 def _kernels() -> dict:
     one = ["x", "w", "words", "table", "first", "idx"]
-    make = lambda name, ins, src: mx.fast.metal_kernel(name=name, input_names=ins, output_names=["y"], header=_UNPACK + _DOT, source=src)
+    make = lambda name, ins, src: mx.fast.metal_kernel(name=name, input_names=ins, output_names=["y"], header=COHERENT + _UNPACK + _DOT, source=src)
     return {"multiply": make("compact_multiply", one, _MULTIPLY), "glu": make("compact_glu", [*one, "up_w", "up_words", "up_table", "up_first"], _GLU),
             "down": make("compact_down", [*one, "share"], _DOWN),
             "expand": mx.fast.metal_kernel(name="expand_words", input_names=["words", "table", "first"], output_names=["scales", "biases"], header=_UNPACK, source=_EXPAND)}
@@ -217,8 +235,8 @@ class CompactPool(SlotPool):
 
 
 @cache
-def agrees(shapes: tuple, n: int = 5) -> bool:
-    """shapes: (rows, groups of 64 weights) of the three projections."""
+def agrees(shapes: tuple, n: int = 9) -> bool:
+    """shapes: (rows, groups of 64 weights) of the three projections. n: at least 8, because MLX hands smaller arrays to kernels in another address space."""
     if any(r % 8 or g % 8 for r, g in shapes):
         return False                                    # MLX uses another kernel then
     rng, parts, tables, plain = np.random.default_rng(0), {}, {}, {}

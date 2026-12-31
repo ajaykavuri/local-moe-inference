@@ -564,8 +564,11 @@ class CacheRuntime:
         st = self.stats
         st.sync_ns += time.perf_counter_ns() - t0
         self._reap()
-        self.cache.release()                          # earlier calls' kernels are complete (see docstring)
         uniq = np.unique(ids)
+        # Earlier calls' kernels are complete (see docstring). Behind gates MLX's multiplies could still find the old bytes of a slot that was used one
+        # layer ago in the GPU's caches (compact.py), so those slots rest for one more layer, if the ring has room for both.
+        rest = self.gated and not getattr(self.pool, "own", False) and self.cache.ring_pinned() + len(uniq) <= self.cfg.ring_slots
+        self.cache.release(keep_last=int(rest))
         plan = self.cache.access(layer, uniq, phase)
         st.calls += 1
         st.experts_requested += len(uniq)
