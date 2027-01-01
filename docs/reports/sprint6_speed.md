@@ -51,6 +51,23 @@ So at 3.3 GB drafting no longer pays measurably. The chat does not draft there w
 | drawn: chat / engine alone | 24.4 / 25.0 ms | 44.9 / 44.6 ms |
 | largest footprint | 11.7 GB | 6.9 GB |
 
+**Reading the prompt.** Time to the first token with the complete setup, measured on January 1, 2027, after the sprint. Synthetic documents with a question, one per length, 128 tokens of answer; medians of 3 repeats, which differ by up to 4.2%. The speed is prompt tokens divided by the time to the first token.
+
+| prompt tokens | 8.3 GB: first token | speed | ms per token after it | 3.3 GB: first token | speed | ms per token after it |
+|---|---|---|---|---|---|---|
+| 1,016 | 1.72 s | 591 tokens/s | 20.0 | 2.64 s | 385 tokens/s | 46.5 |
+| 2,045 | 3.10 s | 659 | 17.4 | 3.08 s | 663 | 33.7 |
+| 4,088 | 6.23 s | 656 | 19.1 | 6.13 s | 667 | 40.7 |
+| 8,174 | 13.24 s | 617 | 21.6 | 12.86 s | 635 | 41.2 |
+| 16,376 | 29.67 s | 552 | 25.3 | 29.11 s | 562 | 40.0 |
+| 32,749 | 71.72 s | 457 | 31.4 | 71.02 s | 461 | 44.1 |
+
+- From about 2,000 tokens the GPU sets the speed, not the SSD: each expert is read at most once per prompt, 2 to 3 s in total, while the GPU computes. So the size of the cache no longer matters.
+- Short prompts of the 20 held-out ones, medians of 6 repeats: 24 tokens take 0.71 s with 8.3 GB and 1.15 s with 3.3 GB, 90 tokens 1.17 and 2.05 s. Here the SSD is the limit, because even a few tokens need many different experts.
+- At 32,749 tokens the first 128 tokens and their top-8 logits were identical to the stored reference in all 6 runs.
+- At 8.3 GB swap grew in some runs: by 109 MB in one of 8,174 tokens, 586 MB in one of 16,376, and 710 and 768 MB in two of 32,749. Their times to the first token were within 4% of the others. The process took up to 14.4 GB, against 9.4 GB with the smaller cache, where swap did not grow.
+- The longest prompt is 6% slower than in [Sprint 3](sprint3_long_context.md) (66.9 s, 3.3 GB). The two were measured in different sessions, and the cause was not looked for.
+
 **A guess that was wrong.** The new draft step looks only at the first 65,536 of 150,144 vocabulary entries, and seemed to cost good drafts. With all entries it is no faster: +0.1 ms [−0.1, +0.4], with 2.78 against 2.77 tokens per pass.
 
 ## The test bench

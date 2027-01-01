@@ -12,6 +12,17 @@ fully loaded model.
 
 Measured on an M4 Pro, plugged in, with greedy decoding ([report](docs/reports/sprint6_speed.md)).
 
+Time until the first token of the answer, by length of the prompt:
+
+| prompt | 8.3 GB cache | 3.3 GB cache |
+|---|---|---|
+| 24 tokens | 0.7 s | 1.2 s |
+| 1,016 tokens | 1.7 s (591 tokens per second) | 2.6 s (385) |
+| 4,088 tokens | 6.2 s (656) | 6.1 s (667) |
+| 32,749 tokens | 72 s (457) | 71 s (461) |
+
+In a conversation only the new message counts; what came before is already processed.
+
 ## Setup
 
 ```bash
