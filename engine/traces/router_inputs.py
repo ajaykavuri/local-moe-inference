@@ -90,7 +90,7 @@ def main() -> None:
     from engine.runtime.budget import BudgetManager
     from engine.runtime.engine import build_engine, close_engine, generate
     from engine.storage.manifest.build import manifest_path_from_config
-    from engine.storage.packer.pack import PackedStore, default_out
+    from engine.storage.packer.compact import open_experts
     from engine.traces.collect import dataset_dir
     from engine.traces.popularity import prefill_popularity
     from engine.traces.prompts import load_suite, render
@@ -106,7 +106,7 @@ def main() -> None:
     nb = spec.expert_nbytes(spec.moe_layers[0])
     tok = AutoTokenizer.from_pretrained(str(spec.path))
     eng = build_engine(spec, "cached", json.loads(manifest_path_from_config(a.config).read_text()), wait_mode="warm",
-                       store=PackedStore(default_out(a.config), ckpt_path=spec.path, nocache=True), prefill_hot=prefill_popularity(),
+                       store=open_experts(a.config, spec.path), prefill_hot=prefill_popularity(),
                        cache_cfg=CacheConfig(int(3.3e9 // nb), 256, policy="tinylfu", phase_mode="separate",
                                              policy_kw=tuned_policy_kw("tinylfu", 3.3)))
     eng.budget = BudgetManager(eng)

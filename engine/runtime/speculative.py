@@ -213,8 +213,7 @@ def block_forward(lm, tokens, kv, capture=(), rb: Rollback | None = None, on_rou
             return x
 
         def finish(f, slots):
-            m = model.layers[f.layer].mlp
-            x = f.h + _mix(m, f.x, rt.apply(m.switch_mlp, {r: rt.pool.tensor(r) for r in rt.pool.roles}, f.x, slots), f.weights)
+            x = f.h + rt.mixture(model.layers[f.layer].mlp, f.x, slots, f.weights)
             if f.layer in capture:
                 sink[f.layer] = x
             return x
@@ -254,6 +253,10 @@ class Drafter:
         return [], []
     def committed(self, tokens, hidden) -> None: ...
     """tokens: the input tokens of the last pass that were right (the pending one first); hidden: their captured layer outputs [1, n, d * layers]."""
+    def queue(self, chosen, drafts, hidden) -> None: ...
+    """Before the host knows the tokens of a pass: chosen, lazy, is the token after each of its T tokens, hidden their captured states. A drafter may
+    send its next draft now (lean.LeanDrafter). `unqueue`: that pass has failed."""
+    def unqueue(self) -> None: ...
     def stop(self) -> None: ...
     """The generation is over, or has failed."""
     def forget(self) -> None:
@@ -438,7 +441,7 @@ class _ResidentOnly:
         for key, (_, slot) in rt.cache.where.items():
             if key not in rt.cache.inflight:
                 res[key // E, key % E], lut[key // E, key % E] = True, slot
-        w = {r: rt.pool.tensor(r) for r in rt.pool.roles}
+        w = rt.pool.weights()
         self.saved = []
         for l in rt.moe:
             b = eng.lm.model.layers[l].mlp
@@ -557,7 +560,7 @@ class StallDrafter(Drafter):
             hit = where.get(base + e)
             if hit is not None and base + e not in inflight:
                 res[e], lut[e] = True, hit[1]
-        return _resident_moe(rt, b, x, mx.array(res), mx.array(lut), {r: rt.pool.tensor(r) for r in rt.pool.roles})[0]
+        return _resident_moe(rt, b, x, mx.array(res), mx.array(lut), rt.pool.weights())[0]
 
 
 # ---------------------------------------------------------------------------------- the loop
@@ -602,13 +605,16 @@ def generate_speculative(eng, prompt_ids, max_new_tokens: int, drafter: Drafter,
 
 def speculative_steps(eng, prompt_ids, max_new_tokens: int, drafter: Drafter, *, stopper: Stopper | None = None, k: int = 7,
                       prefill_chunk: int = 512, topk: int = 8, record_routes: bool = True, stop_on_eos: bool = False, head_start: bool = False,
-                      kv: list | None = None, keep_kv: bool = False, sampling=None):
+                      kv: list | None = None, keep_kv: bool = False, sampling=None, lean: bool = False):
     """Generator like `engine.generate_steps`, with the same meaning of `kv`, `keep_kv`, `sampling` and `topk`; one list of tokens per pass.
     head_start: draft while the pending token's first reads are under way (HeadStart).
+    lean: less time between two passes. The output layer's weights are read once for all tokens of a pass, and the drafter may draft before the
+    host has seen the tokens (`Drafter.queue`).
     Tokens, logits, routes and router weights equal those of `engine.generate` (same GenResult), also when tokens are drawn: the draw at a
     position does not depend on the pass it happens in, and a drafted token counts only if it is the drawn one. The `spec` attribute
     holds the SpecStats. decode_step_s has one entry per GENERATED token: a pass's time is shared equally by the tokens it produced."""
-    from engine.runtime.engine import GenResult, _decode_settings, _logits_last, _rows, eos_ids
+    from engine.runtime.engine import BestLogits, GenResult, _decode_settings, _logits_last, eos_ids
+    from engine.runtime.kernels import rows_once, same_bits, top_k
     from engine.runtime.kv import kv_nbytes, resolve
     from engine.runtime.routing import RouteRecorder
 
@@ -620,26 +626,40 @@ def speculative_steps(eng, prompt_ids, max_new_tokens: int, drafter: Drafter, *,
     eos = eos_ids(eng)
     mods = install_row_linears(lm)
     rec = RouteRecorder(eng.spec.moe_layers) if record_routes else None         # fed by block_forward and the prefiller, no hooks
-    toks, tk_ids, tk_vals, steps, t_ns = [], [], [], [], []
+    toks, best, steps, t_ns = [], BestLogits(topk), [], []
+    width = 0 if sampling is None else sampling.width
+    if lean and eng.rows_once is None:
+        eng.rows_once = same_bits(lm.lm_head)
 
-    def draw(logits, d, at):                             # the tokens at positions at, at + 1, ... up to the first that differs from the draft
-        rows, out = np.array(logits), []
-        for j in range(len(rows)):
-            out.append(sampling.pick(rows[j], at + j))
+    def look(h) -> tuple:
+        """Lazy: the logits [T, vocabulary] after each row of h, and what the host needs to choose the tokens."""
+        x = h.astype(mx.float32)
+        lg = rows_once(lm.lm_head, x[0]) if lean and eng.rows_once else lm.lm_head(x)[0]
+        if sampling is None:
+            return lg, mx.argmax(lg, axis=-1)
+        if not width:
+            return lg, None
+        ids = top_k(lg, width)
+        return lg, ids, mx.take_along_axis(lg, ids, axis=-1)
+
+    def choose(seen, d, at) -> list:
+        """The token after each row, of drawn ones only up to the first that differs from the draft `d`. at: the first one's position."""
+        lg, *few = seen
+        if sampling is None:
+            return np.array(few[0]).tolist()
+        few, out = [np.array(a) for a in few if a is not None], []
+        for j in range(len(lg)):
+            t = sampling.pick_from(few[0][j], few[1][j], at + j, lg.shape[1]) if few else None
+            out.append(sampling.pick(lg[j], at + j) if t is None else t)
             if j < len(d) and out[-1] != d[j]:
                 break
         return out
 
-    def emit(logits, d, at):                             # [T, vocabulary] float32 -> the token after each row, and the top-k rows
-        if not topk:
-            return np.array(mx.argmax(logits, axis=-1)) if sampling is None else draw(logits, d, at), None, None
-        part = mx.argpartition(-logits, kth=topk - 1, axis=-1)[:, :topk]
-        vals = mx.take_along_axis(logits, part, axis=-1)
-        order = mx.argsort(-vals, axis=-1)
-        out = (mx.argmax(logits, axis=-1), mx.take_along_axis(part, order, axis=-1), mx.take_along_axis(vals, order, axis=-1))
-        mx.eval(out)
-        nxt, ids, vals = (np.array(a) for a in out)
-        return nxt if sampling is None else draw(logits, d, at), ids, vals
+    def expected(seen, at):
+        """Lazy: what `choose` will most likely say, for a drafter that does not wait for it."""
+        if sampling is None:
+            return seen[1]
+        return sampling.guess(seen[1], seen[2], mx.array([sampling.number(at + j) for j in range(len(seen[1]))], mx.float32))
 
     rt.on_request_start()
     try:
@@ -652,17 +672,16 @@ def speculative_steps(eng, prompt_ids, max_new_tokens: int, drafter: Drafter, *,
         h = eng.prefiller.run(lm, list(prompt_ids), kv, prefill_chunk, rec, start=start)
         hid, eng.prefiller.captured = eng.prefiller.captured, None
         pos = start + len(prompt_ids)
-        nxt, ids, vals = emit(_logits_last(lm, h)[None].astype(mx.float32), (), pos)
+        seen = look(h[:, -1:])
+        nxt = choose(seen, (), pos)
         if not start:
             drafter.start(list(prompt_ids), hid)
         else:                                            # after a turn that was taken back it has seen other tokens than the model
             (drafter.extend if drafter.fed == start else drafter.start)(list(prompt_ids), hid, start)
         drafter.fed, hid = pos, None
         ttft = time.perf_counter() - t0
-        toks.append(int(nxt[0]))
-        if topk:
-            tk_ids.append(ids[0])
-            tk_vals.append(vals[0])
+        toks.append(nxt[0])
+        best.add(seen[0])
         eng.phase["phase"] = "decode"
         yield toks[-1:]
         while len(toks) < max_new_tokens and not (stop_on_eos and toks[-1] in eos):
@@ -687,11 +706,11 @@ def speculative_steps(eng, prompt_ids, max_new_tokens: int, drafter: Drafter, *,
                     x, rb = ahead.join(lm, d, kv)
                     ahead = (x, ahead.n)
                 h, cap = block_forward(lm, [toks[-1], *d], kv, drafter.capture, rb, rec._on_route if rec else None, ahead, eng.gates)
-                lg, out = lm.lm_head(h.astype(mx.float32))[0], None
-                if sampling is None:
-                    out = emit(lg, d, pos + 1)                        # one evaluation for everything
-                else:
-                    mx.eval(lg)                                       # nothing is drawn from the logits of a failed pass
+                seen = look(h)
+                if lean and cap and len(toks) + T + 1 < max_new_tokens and (sampling is None or width):       # there will be another pass
+                    mx.async_eval(*(a for a in seen if a is not None))
+                    drafter.queue(expected(seen, pos + 1), d, mx.concatenate(cap, axis=-1))
+                mx.eval(*(a for a in seen if a is not None))              # nothing is drawn from the logits of a failed pass
                 if eng.gates is not None and eng.gates.failed():      # take the pass back and repeat it in the normal way
                     if rb is None:
                         eng.gates.undo(kv)
@@ -699,24 +718,22 @@ def speculative_steps(eng, prompt_ids, max_new_tokens: int, drafter: Drafter, *,
                         rb.keep(0, T)
                         rb = Rollback(kv)
                     h, cap = block_forward(lm, [toks[-1], *d], kv, drafter.capture, rb, rec._on_route if rec else None)
-                    lg, out = lm.lm_head(h.astype(mx.float32))[0], None
-                nxt, ids, vals = emit(lg, d, pos + 1) if out is None else out
+                    seen = look(h)
+                    drafter.unqueue()
+                nxt = choose(seen, d, pos + 1)
             n = 0
-            while n < len(d) and d[n] == int(nxt[n]) and not (stop_on_eos and d[n] in eos):     # nothing after a stop token stays in `kv`
+            while n < len(d) and d[n] == nxt[n] and not (stop_on_eos and d[n] in eos):     # nothing after a stop token stays in `kv`
                 n += 1
             if rb is not None:
                 rb.keep(n + 1, T)
             if rec is not None:
                 rec.flush("decode", pos, n + 1)
             drafter.committed([toks[-1], *d[:n]], mx.concatenate(cap, axis=-1)[:, : n + 1] if cap else None)
-            for j in range(n + 1):
-                toks.append(int(nxt[j]))
-                if topk:
-                    tk_ids.append(ids[j])
-                    tk_vals.append(vals[j])
+            toks += nxt[: n + 1]
             t3 = time.perf_counter_ns()
             steps += [(t3 - t1) / 1e9 / (n + 1)] * (n + 1)
             t_ns += [t3] * (n + 1)
+            best.add(seen[0][: n + 1])
             pos += n + 1
             drafter.fed = pos
             st.rounds += 1
@@ -727,12 +744,15 @@ def speculative_steps(eng, prompt_ids, max_new_tokens: int, drafter: Drafter, *,
             st.log.append((len(d), n, [round(float(x), 4) for x in p], t2 - t1, t3 - t2, rt.stats.demand_reads + rt.cache.prefetch["used"] - r0))
             yield toks[-n - 1 :]
         routes = {ph: rec.stacked(ph) for ph in ("prefill", "decode")} if rec else {}
-        g = GenResult(prompt_ids=list(prompt_ids), tokens=toks, topk_ids=_rows(tk_ids), topk_logits=_rows(tk_vals), routes=routes, ttft_s=ttft,
+        topk_ids, topk_logits = best.rows()
+        g = GenResult(prompt_ids=list(prompt_ids), tokens=toks, topk_ids=topk_ids, topk_logits=topk_logits, routes=routes, ttft_s=ttft,
                       decode_step_s=steps, prefill_chunks=-(-len(prompt_ids) // prefill_chunk), hit_eos=any(t in eos for t in toks), kv_bytes=kv_nbytes(kv),
                       decode_t_ns=t_ns, kv=kv if keep_kv else None)
         g.spec = st
         return g
     finally:
+        if eng.gates is not None:
+            eng.gates.settle()
         mx.synchronize()
         eng.prefiller.reset()
         eng.prefiller.capture, eng.prefiller.captured = (), None

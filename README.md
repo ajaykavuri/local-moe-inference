@@ -7,17 +7,17 @@ fully loaded model.
 
 | expert cache | whole process | time per token |
 |---|---|---|
-| 8.3 GB | about 11.5 GB | 31 ms |
-| 3.3 GB | about 6.5 GB | 57 ms |
+| 8.3 GB | about 11.5 GB | 22.5 ms (44 tokens per second) |
+| 3.3 GB | about 6.5 GB | 44 ms |
 
-Measured on an M4 Pro, plugged in, with greedy decoding ([report](docs/reports/gpu_handoff.md)).
+Measured on an M4 Pro, plugged in, with greedy decoding ([report](docs/reports/sprint6_speed.md)).
 
 ## Setup
 
 ```bash
 uv sync                                          # Python 3.13, MLX
 hf download mlx-community/flint-mixed-3-4bit --revision b1c305855ae7c3464813815be4dbd544b22c36aa
-python -m engine.storage.packer.pack             # copies the experts into one read each, 16.6 GB
+python -m engine.storage.packer.compact          # copies the experts into one read each, without loss, 15.4 GB
 ```
 
 For full speed, also download the draft model and train the look-ahead tables once. Without them the chat still works, only slower.
@@ -67,6 +67,6 @@ about the terminal.
 |---|---|---|
 | `uv run pytest -m synthetic` | nothing; builds a tiny model | about 7 min |
 | `uv run pytest -m layer_slice` | the checkpoint, up to 6 GB of memory | about 1 min |
-| `uv run pytest -m golden` | the checkpoint and the packed experts; close other apps | about 90 min |
+| `uv run pytest -m golden` | the checkpoint, the compact experts and the older packed ones (`python -m engine.storage.packer.pack`, 16.6 GB); close other apps | about 105 min |
 
 `uv run pytest` runs the first two.

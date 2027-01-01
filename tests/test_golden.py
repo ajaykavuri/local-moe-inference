@@ -122,6 +122,25 @@ CACHED = {
     "8gb-gated-speculative-dflash-look-ahead-packed": dict(budget_gb=8.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="look-ahead",
                                                            prefill_order="layer", prefill_ahead_min_tokens=129, draft="dflash",
                                                            decode=dict(gates=3, warm_queue=True, decode_buffer_mb=1 << 20, decode_switch_us=20)),
+    # S6.1: less work between two passes (lean.py, gates with a thread of their own), with and without drafts
+    "8gb-lean-speculative-packed": dict(budget_gb=8.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="look-ahead", prefill_order="layer",
+                                        prefill_ahead_min_tokens=129, draft="lean",
+                                        decode=dict(gates=8, lean=True, warm_queue=True, decode_buffer_mb=1 << 20, decode_switch_us=20)),
+    "3gb-lean-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="look-ahead", prefill_order="layer",
+                            prefill_ahead_min_tokens=129, decode=dict(gates=8, lean=True, warm_queue=True, decode_buffer_mb=1 << 20, decode_switch_us=20)),
+    # S6.2: compact experts (storage/packer/compact.py) and their own multiply, at both chat sizes, and with MLX's kernels in the one path that never uses gates
+    "8gb-lean-speculative-compact": dict(budget_gb=8.3, policy="tinylfu", phase_mode="separate", packed=True, form="compact", prefetch="look-ahead",
+                                         prefill_order="layer", prefill_ahead_min_tokens=129, draft="lean",
+                                         decode=dict(gates=8, lean=True, warm_queue=True, decode_buffer_mb=1 << 20, decode_switch_us=20)),
+    # S6.8: everything the chat uses: also word vectors on the SSD and prompts in rows lent by the cache
+    "8gb-everything": dict(budget_gb=8.3, policy="tinylfu", phase_mode="separate", packed=True, form="compact", prefetch="look-ahead",
+                           prefill_order="layer", prefill_ahead_min_tokens=129, draft="lean", idle_memory=True,
+                           decode=dict(gates=8, lean=True, warm_queue=True, decode_buffer_mb=1 << 20, decode_switch_us=20)),
+    "3gb-everything": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, form="compact", prefetch="look-ahead",
+                                         prefill_order="layer", prefill_ahead_min_tokens=129, draft="lean", idle_memory=True,
+                                         decode=dict(gates=8, lean=True, warm_queue=True, decode_buffer_mb=1 << 20, decode_switch_us=20)),
+    "3gb-look-ahead-compact": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, form="compact", prefetch="look-ahead",
+                                   prefill_order="layer", prefill_ahead_min_tokens=129),
     # Sprint 4: rolling speculation with every decode-loop option on; at this size guesses are both right and wrong within a token
     "3gb-rolling-speculation-packed": dict(budget_gb=3.3, policy="tinylfu", phase_mode="separate", packed=True, prefetch="activation",
                                            prefill_order="layer", prefill_ahead_min_tokens=129,
@@ -138,16 +157,18 @@ def cached_engine(request, real_spec, real_manifest):
     from benchmarks.run import trained_predictor
     from engine.cache.manager import CacheConfig
     from engine.runtime.engine import build_engine, close_engine
-    from engine.storage.packer.pack import PackedStore, default_out
+    from engine.storage.packer.compact import compact_out, open_experts
+    from engine.storage.packer.pack import default_out
 
     c = CACHED[request.param]
     nb = real_spec.expert_nbytes(real_spec.moe_layers[0])
     kw = {}
     if c["packed"]:
-        d = default_out(CONFIG)
-        if not (d / "manifest.json").exists():
-            pytest.skip("packed store not built (python -m engine.storage.packer.pack)")
-        kw["store"] = PackedStore(d, ckpt_path=real_spec.path, nocache=True)
+        form = c.get("form", "packed")
+        if not ((compact_out if form == "compact" else default_out)(CONFIG) / "manifest.json").exists():
+            pytest.skip(f"expert files not built (python -m engine.storage.packer.{'compact' if form == 'compact' else 'pack'})")
+        kw["store"] = open_experts(CONFIG, real_spec.path, form)
+        nb = kw["store"].nbytes
     if c["prefetch"] == "activation":
         from engine.runtime.profiles import ACTIVATION_MAPS
         from engine.prefetch.activation import EnginePredictor
@@ -170,10 +191,15 @@ def cached_engine(request, real_spec, real_manifest):
         from engine.traces.popularity import prefill_popularity
 
         kw |= dict(prefill_ahead_min_tokens=c["prefill_ahead_min_tokens"], prefill_hot=prefill_popularity())
-    cfg = CacheConfig(int(c["budget_gb"] * 1e9 // nb), 256, policy=c["policy"], phase_mode=c["phase_mode"],
+    idle = c.get("idle_memory", False)
+    if idle:
+        kw["word_vectors"] = 4096
+    cfg = CacheConfig(int(c["budget_gb"] * 1e9 // nb) + 512 * idle, 256, policy=c["policy"], phase_mode=c["phase_mode"],
                       prefetch_slots=16 if c["prefetch"] else 0)
     # nocache: reading through the OS file cache grows it by GBs next to a wired multi-GB pool (H2.1 saw swap grow here)
     eng = build_engine(real_spec, "cached", real_manifest, nocache=True, cache_cfg=cfg, prefetch_m=8, wait_mode="warm", **kw, **c.get("decode", {}))
+    if idle:
+        eng.prefiller.borrow(True)
     if c.get("scripted_budget"):
         from engine.runtime.budget import BudgetConfig, BudgetManager
 
@@ -188,12 +214,16 @@ def cached_engine(request, real_spec, real_manifest):
         from engine.runtime.speculative import StallDrafter
 
         eng.drafter = StallDrafter(eng)
-    elif c.get("draft") == "dflash":
+    elif c.get("draft") in ("dflash", "lean"):
         from engine.runtime.profiles import dflash_path
+        from engine.runtime.lean import LeanDrafter
         from engine.runtime.speculative import DFlashDrafter
 
         try:
             eng.drafter = DFlashDrafter(eng.lm, dflash_path())
+            eng.drafter = LeanDrafter(eng.drafter) if c["draft"] == "lean" else eng.drafter
+            if idle:
+                eng.lm.model.embed_tokens.pin([eng.drafter.cfg.mask_token_id])
         except FileNotFoundError:                       # huggingface_hub's LocalEntryNotFoundError is one
             close_engine(eng)
             pytest.skip("draft model not downloaded (incoai/Flint-DFlash2)")
@@ -229,7 +259,7 @@ def test_cached_matches_golden(cached_engine, meta, rid):
         from engine.runtime.speculative import generate_speculative
 
         limit += 2**30                                  # the draft model
-        run = partial(generate_speculative, drafter=cached_engine.drafter, k=7, head_start=c.get("head_start", False))
+        run = partial(generate_speculative, drafter=cached_engine.drafter, k=7, head_start=c.get("head_start", False), lean=c["draft"] == "lean")
     else:
         run = generate
     with MemWatch(max_footprint=limit, max_swap_growth=2**30) as w:
@@ -238,9 +268,11 @@ def test_cached_matches_golden(cached_engine, meta, rid):
     errs = compare(g, result_to_arrays(out))
     assert not errs, errs
     rt = cached_engine.runtime
-    assert not rt.cache.pins and not rt.pending
-    if c.get("draft") == "dflash":
+    assert not rt.cache.pins and not rt.pending and not rt.lent
+    if c.get("draft") in ("dflash", "lean"):
         assert out.spec.accepted > 0
+    if c.get("draft") == "lean":
+        assert cached_engine.rows_once
     if c.get("draft") == "stall":
         assert cached_engine.drafter.pieces > 0
     if "gates" in c.get("decode", {}):

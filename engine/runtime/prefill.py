@@ -66,11 +66,12 @@ class _Source:
 class StageBuffers:
     """Two whole-layer expert buffers with explicit states. Main thread only (reads run in the IOPool)."""
 
-    def __init__(self, store, cache_host: dict, *, workers: int = 16):
-        from engine.runtime.cached import SlotPool
+    def __init__(self, store, cache_host: dict, *, workers: int = 16, pool=None):
+        """pool: 2 * E rows to use instead of memory of their own (cached.PoolWindow)."""
+        from engine.runtime.cached import make_pool
 
         self.E = store.num_experts
-        self.pool = SlotPool(store, 2 * self.E)
+        self.pool = make_pool(store, 2 * self.E) if pool is None else pool
         self.src = _Source(store, cache_host)
         self.io = IOPool(self.src, self.pool.host, workers=workers, queue_limit=4 * self.E)
         self.state = ["free", "free"]
@@ -131,10 +132,9 @@ class StageBuffers:
         return out
 
     def use(self, b: int) -> dict:
-        """role -> [E, ...] weights of the layer, as views of the buffer (no copy)."""
+        """role -> [E, ...] weights of the layer: views of the buffer, but for compact experts scales and biases are written out."""
         self._to(b, "in_use")
-        lo = b * self.E
-        return {r: self.pool.tensor(r)[lo : lo + self.E] for r in self.pool.roles}
+        return self.pool.stack(b * self.E, (b + 1) * self.E)
 
     def release(self, b: int) -> None:
         """Only after the GPU finished every kernel that reads the buffer."""
@@ -182,7 +182,8 @@ class LayerMajorPrefill:
         tokens locked up the GPU ("firmware-detected lockup", macOS 27.0.1, MLX 0.32.5), about once per 28 of them in a row; waiting
         costs no measurable time (docs/reports/gpu_lockup.md). It also limits the working memory that queued chunks hold."""
         self.rt = rt
-        self.stage = StageBuffers(rt.store, rt.pool.host, workers=rt.io_workers)
+        self.stage = self.own = StageBuffers(rt.store, rt.pool.host, workers=rt.io_workers)
+        self.window = None      # the same in rows that the expert cache lends for the time of a prompt, see `borrow`
         L, E = len(rt.moe), rt.E
         hot = np.zeros((L, E)) if hot is None else np.asarray(hot)
         if hot.shape != (L, E):
@@ -196,11 +197,31 @@ class LayerMajorPrefill:
         self.cancel = None      # function without arguments, asked before every layer: True stops the prompt with `Cancelled`
         self.lean = False       # one buffer instead of two: half the memory, no overlap of reads with compute, same outputs
 
+    def borrow(self, on: bool) -> None:
+        """on: read prompts into rows lent by the expert cache, and free the buffers of our own. The cache may be 2 * E experts larger for the same
+        memory; every prompt costs it that many of its least useful ones. Between two requests."""
+        from engine.runtime.cached import PoolWindow
+
+        if on and self.window is None:
+            self.window = StageBuffers(self.rt.store, self.rt.pool.host, workers=self.rt.io_workers, pool=PoolWindow(self.rt, 2 * self.rt.E))
+        self.stage = self.window if on else self.own
+        if on:
+            self.own.unload()
+
+    def _give_back(self) -> None:
+        if self.rt.lent:
+            self.window.pool.unload()               # its views would keep the memory of a pool that is replaced later
+            self.rt.take_back()
+
     def reset(self) -> None:
         self.stage.reset()
+        self._give_back()
 
     def close(self) -> None:
-        self.stage.close()
+        self.reset()
+        self.own.close()
+        if self.window is not None:
+            self.window.close()
 
     def _grab(self, got: dict, i: int, xs: list) -> None:
         if i in self.capture:
@@ -221,6 +242,8 @@ class LayerMajorPrefill:
 
         rt, stage, model = self.rt, self.stage, lm.model
         lean = self.lean
+        if stage is self.window:
+            rt.lend(2 * rt.E)
         stage.pool.load((1 if lean else 2) * rt.E)    # no-op unless the memory manager took the idle buffers or changed `lean`
         st = rt.stats
         ph = st.per_phase.setdefault("prefill", {"calls": 0, "experts": 0, "reads": 0, "sync_ns": 0, "io_wait_ns": 0,
@@ -336,4 +359,5 @@ class LayerMajorPrefill:
             for s, r in zip(starts, routes):
                 rec.add_step(r, "prefill", start + s)
             rec.discard_pending()
+        self._give_back()
         return h

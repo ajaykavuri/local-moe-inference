@@ -27,6 +27,11 @@ Raw material, not a draft. All numbers: MacBook Pro M4 Pro, 24 GB, `flint-mixed-
   - Then letting the GPU wait inside a kernel: 43.0 → 35.3 without drafting, **31.4** with it, 32 tokens per second. Our record
   - The old best measured 36.4 in those same runs, so the fair step is 36.4 → 31.4
 - The same trick at 3.3 GB: 58.7 → 57.2 with drafting, 61.9 → 59.8 without
+- Last sprint, full model: **8.3 GB 31.2 → 22.5 ms (44 tokens per second), 3.3 GB 57.1 → 43.8 ms**
+  - Biggest step: a lossless compact format for the experts plus our own multiply, 29.0 → 24.9
+  - The rest: less work between passes, and no idle memory (word vectors on the SSD, prompts borrow cache rows)
+  - All 444 full-model tests still identical, bit for bit
+  - Side effect: at 3.3 GB drafting no longer helps; the waiting it fixed is gone
 
 ## What worked
 - **Cache**
@@ -79,7 +84,7 @@ Raw material, not a draft. All numbers: MacBook Pro M4 Pro, 24 GB, `flint-mixed-
 
 ## What didn't work
 - **A crystal ball for the cache** (evict what the drafts say is not needed soon)
-  - Found in RAM: 50% with what the engine uses, 56% best without drafts, 57.5% with drafts, 75% perfect
+  - Found in RAM: 55% with what the engine uses, 56% best without drafts, 57.5% with drafts, 75% perfect
   - Drafts close 8% of the gap to perfect; the goal was 33%
   - Even the *true* experts of the next 8 tokens close only 33%
 - **Drafting inside every SSD wait** (the original idea of the sprint)
@@ -124,8 +129,9 @@ Raw material, not a draft. All numbers: MacBook Pro M4 Pro, 24 GB, `flint-mixed-
 - Head start: no paper found that does exactly this, but not all were read in full. Say it that way
 - Safe claim: one laptop, one user, exact outputs, all the numbers including the bad ones
 
-## A lead for later
-- Evicting by "which experts usually follow the ones just used": about 11% fewer misses than now, no drafts needed. Simulation only
+## A lead that was wrong
+- "Evicting by which experts usually follow the ones just used gives 11% fewer misses": taken back on 2026-12-30
+- That simulator underrated our own cache rule. The one that matches the engine shows no real difference (found in RAM: 55.9 vs 55.2% at 3.3 GB, 82.6 vs 82.8% at 8.3 GB)
 
 ## Papers to credit
 - Drafting for offloaded experts: MoE-SpeQ 2511.14102, SP-MoE 2510.10302, SpecMoEOff 2508.21706, DraftExpert 2607.24434

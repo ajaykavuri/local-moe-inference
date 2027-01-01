@@ -43,6 +43,7 @@ class Engine:
     prefiller: object | None = None    # LayerMajorPrefill when prefill_order == "layer"
     rolling: object | None = None      # RollingDecode (engine/runtime/branch.py): decode steps guess that experts are resident
     gates: object | None = None        # GatedDecode (engine/runtime/gated.py): the GPU waits for the host inside a kernel
+    rows_once: bool | None = None      # does kernels.rows_once give MLX's bits for the output layer? (asked once)
     decode_switch_us: float | None = None  # Python thread switch interval while decoding (None: Python's own, 5000 us)
     decode_buffer_mb: int | None = None  # MLX command-buffer size limit while decoding (None: MLX's own, 50 MB on an M4 Pro)
 
@@ -58,7 +59,7 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
                  prefill_order: str | None = None, prefill_hot=None, prefill_ahead_min_tokens: int | None = None,
                  kv=None, prefetch_early: bool | None = None, lookahead=None, lookahead_readers: int = 2,
                  speculate: str | None = None, warm_queue: bool = False, decode_buffer_mb: int | None = None,
-                 decode_switch_us: float | None = None, gates: int = 0) -> Engine:
+                 decode_switch_us: float | None = None, gates: int = 0, lean: bool = False, word_vectors: int = 0) -> Engine:
     """mlx_cache_limit: cap on MLX's freed-buffer cache in offload modes. Slot tensors have a
     different size on nearly every call, so uncapped the allocator cache grows ~0.25 GB per MoE
     layer during prefill (measured: 8 GiB by layer 28 of one 512-token chunk); 512 MiB keeps a
@@ -69,7 +70,10 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
     kv: KVConfig or preset name (engine/runtime/kv.py). Anything but None / "bf16" is lossy.
     speculate: "predicted" or "always": run decode steps through engine/runtime/branch.py. Cached mode only; same outputs.
     gates: how many layers to queue on the GPU behind gates while decoding (3 is best; 0: off), see engine/runtime/gated.py. Same outputs.
+    lean: the gates are served by a thread of their own, and it and the readers get priority (gated.py). Queue about 8 layers then.
     warm_queue: see CacheRuntime.wait.
+    word_vectors: keep only this many rows of the input embedding in RAM and read the others from the SSD (4,096 is a good number; 0: all in
+    RAM), see engine/runtime/word_vectors.py. Same outputs. The caller gives the freed memory to the cache.
     decode_buffer_mb: MLX commits a command buffer once the tensors it uses exceed 50 MB. It counts whole tensors, so every kernel that
     reads the multi-GB expert pool forces a commit of its own. A large value lets decode steps batch them. Applies to decode only.
     decode_switch_us: the read threads are Python threads: a queued read starts only when the main thread lets go of the GIL, which it
@@ -118,7 +122,7 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
                                        prefetch_m=prefetch_m, io_workers=io_workers, record_events=record_events,
                                        overlap=overlap, min_score=prefetch_min_score, wait_mode=wait_mode,
                                        prefetch_early=prefetch_early, lookahead=lookahead, lookahead_readers=lookahead_readers,
-                                       warm_queue=warm_queue)
+                                       warm_queue=warm_queue, urgent=lean)
             if speculate is not None:
                 from engine.runtime.branch import RollingDecode
 
@@ -126,7 +130,7 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
             if gates:
                 from engine.runtime.gated import GatedDecode
 
-                eng.gates = GatedDecode(eng.runtime, lead=gates)
+                eng.gates = GatedDecode(eng.runtime, lead=gates, threaded=lean)
             if prefill_order == "layer":
                 from engine.runtime.prefill import LayerMajorPrefill
 
@@ -145,6 +149,10 @@ def build_engine(spec: FlintSpec, mode: str = "offload", manifest: dict | None =
                 # Replacing the module drops the lazily-loaded stacked expert arrays unread.
                 block.switch_mlp = OffloadedSwitchGLU(l, eng.residency, spec.num_experts, cfg["hidden_size"],
                                                       cfg["moe_intermediate_size"], quant, eng.phase)
+    if word_vectors:
+        from engine.runtime.word_vectors import install
+
+        install(lm, spec, rows=word_vectors)
     _materialize_by_shard(lm, spec)
     eng.load_s = time.perf_counter() - t0
     return eng
@@ -188,6 +196,8 @@ def close_engine(eng: Engine) -> None:
         mx.synchronize()
         eng.prefiller.close()
         eng.prefiller = None
+    if eng.gates is not None:
+        eng.gates.close()
     if eng.runtime is not None:
         eng.runtime.close()
         eng.runtime = None
@@ -228,7 +238,10 @@ def _decode_settings(eng: Engine):
     try:
         if eng.decode_switch_us is not None:
             sys.setswitchinterval(eng.decode_switch_us * 1e-6)
-        with nullcontext() if eng.decode_buffer_mb is None else mx.config.scoped_update(MLX_MAX_MB_PER_BUFFER=eng.decode_buffer_mb):
+        limits = {} if eng.decode_buffer_mb is None else {"MLX_MAX_MB_PER_BUFFER": eng.decode_buffer_mb}
+        if eng.gates is not None and eng.gates.threaded:         # what follows a pass is queued while its last gates are closed: no splitting (gated.py)
+            limits = {"MLX_MAX_MB_PER_BUFFER": 1 << 20, "MLX_MAX_OPS_PER_BUFFER": 1 << 20}
+        with mx.config.scoped_update(**limits) if limits else nullcontext():
             yield
     finally:
         sys.setswitchinterval(old)
@@ -239,8 +252,33 @@ def eos_ids(eng: Engine) -> set[int]:
     return set(eos) if isinstance(eos, (list, tuple)) else set() if eos is None else {eos}
 
 
-def _rows(rows: list) -> np.ndarray:
-    return np.stack(rows) if rows else np.zeros((0, 0))
+class BestLogits:
+    """The k best logits of every generated token. Worked out at the end, or for 128 tokens at once: sorting the vocabulary is not part of
+    generating a token, and must not be measured as if it were."""
+
+    def __init__(self, k: int):
+        self.k, self.held, self.n, self.ids, self.values = k, [], 0, [], []
+
+    def add(self, logits) -> None:
+        """logits [n, vocabulary] float32, evaluated."""
+        if self.k:
+            self.held.append(logits)
+            self.n += len(logits)
+            if self.n >= 128:
+                self._sort()
+
+    def _sort(self) -> None:
+        for lg in self.held:
+            part = mx.argpartition(-lg, kth=self.k - 1, axis=-1)[:, : self.k]
+            vals = mx.take_along_axis(lg, part, axis=-1)
+            order = mx.argsort(-vals, axis=-1)
+            self.ids.append(np.array(mx.take_along_axis(part, order, axis=-1)))
+            self.values.append(np.array(mx.take_along_axis(vals, order, axis=-1)))
+        self.held, self.n = [], 0
+
+    def rows(self) -> tuple[np.ndarray, np.ndarray]:
+        self._sort()
+        return tuple(np.concatenate(a) if a else np.zeros((0, 0)) for a in (self.ids, self.values))
 
 
 def _logits_last(lm, h) -> mx.array:
@@ -280,6 +318,8 @@ def generate_steps(eng: Engine, prompt_ids: list[int], max_new_tokens: int, *, p
     try:
         return (yield from _generate(eng, rec, prompt_ids, max_new_tokens, prefill_chunk, topk, stop_on_eos, kv, keep_kv, sampling))
     finally:
+        if eng.gates is not None:
+            eng.gates.settle()
         if eng.runtime is not None:
             mx.synchronize()            # no kernel may still read a slot before pins are dropped
             if eng.prefiller is not None:
@@ -297,23 +337,11 @@ def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk,
     start = int(cache[0].offset)        # tokens already in the conversation
     eos = eos_ids(eng)
 
-    toks, tk_ids, tk_vals, steps, t_ns = [], [], [], [], []
+    toks, best, steps, t_ns = [], BestLogits(topk), [], []
 
     def emit(logits, position):
         """The token at `position`, counted from the start of the conversation."""
-        lv = logits.astype(mx.float32)
-        if not topk:
-            toks.append(int(mx.argmax(lv).item()) if sampling is None else sampling.pick(lv, position))
-            return toks[-1]
-        part = mx.argpartition(-lv, kth=topk - 1)[:topk]
-        vals = lv[part]
-        order = mx.argsort(-vals)
-        ids, vals = part[order], vals[order]
-        nxt = mx.argmax(lv)
-        mx.eval(nxt, ids, vals)
-        toks.append(int(nxt.item()) if sampling is None else sampling.pick(lv, position))
-        tk_ids.append(np.array(ids))
-        tk_vals.append(np.array(vals))
+        toks.append(int(mx.argmax(logits).item()) if sampling is None else sampling.pick(logits, position))
         return toks[-1]
 
     t0 = time.perf_counter()
@@ -322,7 +350,7 @@ def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk,
     if eng.prefiller is not None:
         eng.phase["phase"] = "prefill"
         h = eng.prefiller.run(lm, list(prompt_ids), cache, prefill_chunk, rec, start=start)
-        logits = _logits_last(lm, h)
+        logits = _logits_last(lm, h).astype(mx.float32)
         mx.eval(logits)
         n_chunks = -(-len(prompt_ids) // prefill_chunk)
     for s in range(0, len(prompt_ids) if eng.prefiller is None else 0, prefill_chunk):
@@ -330,7 +358,7 @@ def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk,
         eng.phase["phase"] = "prefill"
         h = lm.model(mx.array([chunk]), cache=cache)
         last = s + prefill_chunk >= len(prompt_ids)
-        logits = _logits_last(lm, h) if last else None
+        logits = _logits_last(lm, h).astype(mx.float32) if last else None
         mx.eval([c.state for c in cache] + ([logits] if last else [h]))
         if rec:
             rec.flush("prefill", start + s)
@@ -338,6 +366,7 @@ def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk,
     pos = start + len(prompt_ids)
     tok = emit(logits, pos)
     ttft = time.perf_counter() - t0
+    best.add(logits[None])
     hit_eos = tok in eos
     yield [tok]
 
@@ -349,11 +378,11 @@ def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk,
         with _decode_settings(eng):
             step = eng.gates or eng.rolling
             h = lm.model(mx.array([[tok]]), cache=cache) if step is None else step.step(lm, tok, cache)
-            logits = _logits_last(lm, h)
+            logits = _logits_last(lm, h).astype(mx.float32)
             mx.eval(logits)
             if eng.gates is not None and eng.gates.failed():
                 eng.gates.undo(cache)
-                logits = _logits_last(lm, lm.model(mx.array([[tok]]), cache=cache))
+                logits = _logits_last(lm, lm.model(mx.array([[tok]]), cache=cache)).astype(mx.float32)
                 mx.eval(logits)
         if rec:
             rec.flush("decode", pos)
@@ -362,13 +391,15 @@ def _generate(eng: Engine, rec, prompt_ids, max_new_tokens, prefill_chunk, topk,
             eng.budget.tick(cache, where="decode")     # the token is evaluated: a safe point for a resize
         steps.append(time.perf_counter() - ts)
         t_ns.append(time.perf_counter_ns())
+        best.add(logits[None])
         hit_eos = hit_eos or tok in eos
         pos += 1
         yield [tok]
 
     routes = {ph: rec.stacked(ph) for ph in ("prefill", "decode")} if rec else {}
     kv_bytes = kv_nbytes(cache)
-    return GenResult(prompt_ids=list(prompt_ids), tokens=toks, topk_ids=_rows(tk_ids), topk_logits=_rows(tk_vals),
+    topk_ids, topk_logits = best.rows()
+    return GenResult(prompt_ids=list(prompt_ids), tokens=toks, topk_ids=topk_ids, topk_logits=topk_logits,
                      routes=routes, ttft_s=ttft, decode_step_s=steps, prefill_chunks=n_chunks, hit_eos=hit_eos,
                      kv_bytes=kv_bytes, decode_t_ns=t_ns, kv=cache if keep_kv else None)
 

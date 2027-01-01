@@ -24,6 +24,7 @@ GPU to have finished all earlier layers, including every kernel that read those 
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
 from dataclasses import dataclass, field
 
@@ -65,6 +66,14 @@ class SlotPool:
     def tensor(self, role: str) -> mx.array:
         a = self.arrays[role]
         return a.view(mx.bfloat16) if role in self.bf16 else a
+
+    def weights(self) -> dict:
+        """What `CacheRuntime.apply` computes with: role -> tensor of all slots."""
+        return {r: self.tensor(r) for r in self.roles}
+
+    def stack(self, lo: int, hi: int) -> dict:
+        """Rows lo..hi in the form of the unmodified model, for MLX's own kernels. No copy here."""
+        return {r: self.tensor(r)[lo:hi] for r in self.roles}
 
     def _views(self) -> None:
         for r, a in self.arrays.items():
@@ -116,6 +125,40 @@ class SlotPool:
             self.nbytes = self.expert_nbytes * self.n_slots
 
 
+class PoolWindow:
+    """The rows after the cache's own, lent to a prompt (CacheRuntime.lend), with the interface of a pool of their own."""
+
+    def __init__(self, rt, n_slots: int):
+        self.rt, self.n_slots, self.nbytes, self.host = rt, n_slots, 0, {}       # the memory belongs to the cache
+        self.roles, self.expert_nbytes = rt.pool.roles, rt.pool.expert_nbytes
+
+    def load(self, n_slots: int | None = None) -> None:
+        if n_slots not in (None, self.n_slots) or not self.rt.lent:
+            raise RuntimeError("the window has one size and is there only while the cache lends it")
+        self.lo = self.rt.cfg.total_slots
+        self.host.update({r: h[self.lo : self.lo + self.n_slots] for r, h in self.rt.pool.host.items()})
+
+    def unload(self) -> int:
+        self.host.update(dict.fromkeys(self.host))
+        return 0
+
+    def tensor(self, role: str) -> mx.array:
+        return self.rt.pool.tensor(role)[self.lo : self.lo + self.n_slots]
+
+    def stack(self, lo: int, hi: int) -> dict:
+        return self.rt.pool.stack(self.lo + lo, self.lo + hi)
+
+
+def make_pool(store, n_slots: int) -> SlotPool:
+    from engine.storage.packer.compact import CompactStore
+
+    if isinstance(store, CompactStore):
+        from engine.runtime.compact import CompactPool
+
+        return CompactPool(store, n_slots)
+    return SlotPool(store, n_slots)
+
+
 @dataclass
 class CacheStats:
     calls: int = 0
@@ -149,12 +192,12 @@ class CacheRuntime:
     def __init__(self, spec, store, cfg: CacheConfig, phase_ref: dict, *, predictor=None, prefetch_m: int = 8,
                  io_workers: int = 16, record_events: bool = False, overlap: bool = True,
                  min_score: float = 0.0, wait_mode: str = "auto", prefetch_early: bool | None = None, lookahead=None, lookahead_readers: int = 2,
-                 warm_queue: bool = False):
+                 warm_queue: bool = False, urgent: bool = False):
         """prefetch_early: predict and submit the next layer's reads right behind this layer's demand reads, instead of after they
         finished. Default: on for the activation predictor, off for the n-gram tables (as measured in Sprint 2).
         lookahead: a engine.prefetch.activation.LookaheadPredictor instead of `predictor`: read for several layers ahead, nearest first, behind the
         demand reads (off by default; numbers in docs/reports/sprint4_drafting.md).
-        warm_queue: see `wait`."""
+        warm_queue: see `wait`. urgent: the look-ahead readers run with priority (aio.urgent_thread)."""
         from engine.storage.io.aio import IOPool, PriorityIOPool
 
         if lookahead is not None and predictor is not None:
@@ -170,10 +213,10 @@ class CacheRuntime:
         self.phase = phase_ref
         self.events: list | None = [] if record_events else None
         self.cache = SlotCache(cfg, self.moe, self.E, events=self.events)
-        self.pool = SlotPool(store, cfg.total_slots)
+        self.pool = make_pool(store, cfg.total_slots)
         self.look = lookahead is not None
         self.io_workers = io_workers
-        self.io = PriorityIOPool(store, self.pool.host, workers=lookahead_readers) if self.look else IOPool(store, self.pool.host, workers=io_workers)
+        self.io = PriorityIOPool(store, self.pool.host, workers=lookahead_readers, urgent=urgent) if self.look else IOPool(store, self.pool.host, workers=io_workers)
         self.predictor = predictor = lookahead if self.look else predictor
         self.M = lookahead.m if self.look else prefetch_m if predictor is not None else 0
         self.from_x = getattr(predictor, "from_activations", False)      # predicts from the router input, not from past routes
@@ -191,6 +234,7 @@ class CacheRuntime:
         self.wait_mode = wait_mode
         self.warm_queue = warm_queue
         self.gated = False                       # inside a gated pass (gated.py): the GPU spins at a gate and stays awake by itself
+        self.lent = 0                            # rows of the pool that a prompt is using, see `lend`
         self.filler = None                       # callable: useful GPU work for the stalls, instead of throwaway kernels; see `wait`
         self.guess: dict[int, list[int]] = {}    # MoE position -> the top_k experts last predicted for it (branch.py's gate)
         self._resolve_wait_mode()
@@ -278,6 +322,8 @@ class CacheRuntime:
         experts that stay are re-read from SSD (~0.2 s per GB kept), so memory never holds two pools. Waits for every read first, so no read writes into a slot that moves. Waiting for the GPU is
         defensive: today's callers resize right after a token or a request was fully evaluated, and MLX keeps a replaced tensor alive
         while a queued kernel still uses it (a test that drops the wait cannot tell, which is why this says so here)."""
+        if self.lent:
+            raise RuntimeError("the pool cannot change its size while a prompt uses some of its rows")
         t0 = time.perf_counter_ns()
         mx.synchronize()
         self._drain()
@@ -296,6 +342,31 @@ class CacheRuntime:
         self.stats.restore_reads += restored
         self.stats.resize_ns += dt
         return {"old_slots": old, "new_slots": capacity_slots, "kept": len(keep), "restored": restored, "ms": dt / 1e6}
+
+    def lend(self, n: int) -> None:
+        """Give the last n rows of the pool to a prompt: the n least useful experts go, and those that stay move out of the way (at most n copies
+        in RAM). Between two requests only, when no kernel and no read uses the pool. The memory of the prompt buffers is otherwise idle while
+        tokens are generated."""
+        if self.lent or n > self.cfg.capacity_slots:
+            raise RuntimeError(f"cannot lend {n} rows: {self.lent} are lent already, the cache has {self.cfg.capacity_slots}")
+        self._drain()
+        self.cache.release()
+        moves = list(self.cache.resize(self.cfg.capacity_slots - n, renumber=False).items())
+        self.lent = n
+
+        def copy(part):
+            for old, new in part:
+                for h in self.pool.host.values():
+                    h[new] = h[old]
+
+        with ThreadPoolExecutor(4) as ex:
+            list(ex.map(copy, [moves[i::4] for i in range(4)]))
+
+    def take_back(self) -> None:
+        """The prompt is done with the rows. They are free again; nothing has to be moved."""
+        if self.lent:
+            n, self.lent = self.lent, 0
+            self.cache.resize(self.cfg.capacity_slots + n)
 
     # ------------------------------------------------------------------ prefetch bookkeeping
     def _finish_prefetch(self, k, fut, ok):
@@ -493,8 +564,11 @@ class CacheRuntime:
         st = self.stats
         st.sync_ns += time.perf_counter_ns() - t0
         self._reap()
-        self.cache.release()                          # earlier calls' kernels are complete (see docstring)
         uniq = np.unique(ids)
+        # Earlier calls' kernels are complete (see docstring). Behind gates MLX's multiplies could still find the old bytes of a slot that was used one
+        # layer ago in the GPU's caches (compact.py), so those slots rest for one more layer, if the ring has room for both.
+        rest = self.gated and not getattr(self.pool, "own", False) and self.cache.ring_pinned() + len(uniq) <= self.cfg.ring_slots
+        self.cache.release(keep_last=int(rest))
         plan = self.cache.access(layer, uniq, phase)
         st.calls += 1
         st.experts_requested += len(uniq)
@@ -505,13 +579,16 @@ class CacheRuntime:
         t_sync_end = time.perf_counter_ns()
         ph["sync_ns"] += t_sync_end - t0
 
-        if self.pending:                              # queued reads this layer turned out not to need: out of the way first
-            self._cancel_stale(layer, set(int(e) for e in uniq))
         if ready is not None and not plan.reads and not plan.waits:
             ready(plan)
         early_futs = []
-        if ahead and self.early:
+        if ahead and self.look:                       # a sorted queue: these go first, whatever else is in it
             early_futs = [self.io.submit(layer, e, s, "demand") for e, s in plan.reads]
+        if self.pending:                              # queued reads this layer turned out not to need
+            self._cancel_stale(layer, set(int(e) for e in uniq))
+        if ahead and self.early:
+            if not self.look:
+                early_futs = [self.io.submit(layer, e, s, "demand") for e, s in plan.reads]
             if self.look:
                 for e in plan.waits:                  # still queued: needed now
                     if layer * self.E + e in self.pending:
@@ -577,17 +654,31 @@ class CacheRuntime:
         if ids.size < self.compact_threshold:
             self.stats.pool_calls += 1
             lut[plan.experts] = np.asarray(plan.slots, dtype=ids.dtype)
-            w = {r: self.pool.tensor(r) for r in self.pool.roles}
+            w = self.pool.weights()
         else:
             self.stats.compact_calls += 1
             rows = mx.array(np.asarray(plan.slots, dtype=np.uint32))
-            w = {r: self.pool.tensor(r)[rows] for r in self.pool.roles}
+            w = self.pool.weights()
+            w = {r: a[rows] for r, a in w.items()} if type(w) is dict else w.expanded(rows)
             lut[plan.experts] = np.arange(len(plan.experts), dtype=ids.dtype)
         return self.apply(mod, w, x, mx.array(lut[ids]), args, kwargs)
 
+    def mixture(self, mlp, x, slots, share):
+        """The output of the MoE block `mlp` for its input x, given the experts' slots [1, T, k] and their weights: SparseMoeBlock.__call__ after the router."""
+        w = self.pool.weights()
+        if type(w) is not dict and w.own:
+            y = w.mixed(x, slots, share)
+        else:
+            y = (self.apply(mlp.switch_mlp, w, x, slots).astype(mx.float32) * share[..., None]).sum(axis=-2).astype(x.dtype)
+        return y if mlp.shared_expert is None else y + mlp.shared_expert(x)
+
     @staticmethod
     def apply(mod, w: dict, x, idx, args=(), kwargs={}):
-        """Run the upstream SwitchGLU with weight tensors `w` (role -> [n, ...]) and row indices `idx`."""
+        """Run the upstream SwitchGLU with weight tensors `w` (role -> [n, ...]) and row indices `idx`. Compact weights bring their own multiply."""
+        if type(w) is not dict:
+            if w.own:
+                return w.network(x, idx)
+            w, idx = w.expanded(idx.reshape(-1)), mx.arange(idx.size, dtype=mx.uint32).reshape(idx.shape)
         inner = mod._inner
         try:
             for p in ("gate_proj", "up_proj", "down_proj"):

@@ -20,7 +20,7 @@ import numpy as np
 from engine.storage.manifest.build import expert_checksum, file_sha256, hf_blob_sha256
 
 F_NOCACHE = getattr(fcntl, "F_NOCACHE", 48)
-NP_DTYPE = {"U32": np.uint32, "BF16": np.uint16, "F16": np.float16, "F32": np.float32, "U8": np.uint8}
+NP_DTYPE = {"U32": np.uint32, "U16": np.uint16, "BF16": np.uint16, "F16": np.float16, "F32": np.float32, "U8": np.uint8}
 
 
 def aligned_empty(shape, dtype) -> np.ndarray:

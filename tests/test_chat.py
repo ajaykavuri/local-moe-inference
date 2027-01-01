@@ -373,7 +373,7 @@ class FakeArms:
     def __init__(self, config, arms, budget_gb, *, wait_mode):
         FakeArms.made, self.sets, self.wait_mode = self, [], wait_mode
         self.arms, self.cfg = {a: profiles.parse(a) for a in arms}, {"runtime": {"prefill_chunk": 512}}
-        self.drafters = {"dflash": "D"}
+        self.drafters = {"dflash": "D", "lean": "D"}
 
         class Pool:
             nbytes = 7
@@ -385,6 +385,7 @@ class FakeArms:
         self.eng, self.pool = E, Pool
 
     set = lambda self, arm, gb: self.sets.append((arm, gb))
+    drafter = profiles.Arms.drafter
     stopper = lambda self, arm, sampled=False: type("S", (), {})() if self.arms[arm]["stop"] else None
 
 
@@ -404,18 +405,18 @@ def test_fast_engine_chooses_and_shrinks(monkeypatch):
     monkeypatch.setattr(profiles, "on_ac_power", lambda: ac[0])
     ac, make = [True], lambda **k: profiles.FastEngine(probe=lambda: dict(state), clock=lambda: now[0], **k)
     e = make()
-    assert e.size == "large" and e.arm == "dflash:k=7,stop=1,pf=look,w=1,g=3" and e.drafter == "D" and not e.notes and FakeArms.made.wait_mode == "auto"
+    assert e.size == "large" and e.arm == "dflash:k=7,stop=1,pf=look,w=1,g=8,f=1,v=1,b=1" and e.drafter == "D" and not e.notes and FakeArms.made.wait_mode == "auto"
     e.before_turn(True)                                         # drawn tokens: drafting pays with the large cache only
-    assert e.arm == "dflash:k=7,stop=1,pf=look,w=1,g=3"
+    assert e.arm == "dflash:k=7,stop=1,pf=look,w=1,g=8,f=1,v=1,b=1"
     e.size = "small"
     e.before_turn(True)
     e.size = "large"
-    assert e.arm == "plain:pf=look,w=1,g=3" and e.drafter is None and e.stopper is None
+    assert e.arm == "plain:pf=look,w=1,g=8,f=1,v=1,b=1" and e.drafter is None and e.stopper is None
     ac[0] = False
     e.before_turn(False)
-    assert e.arm == "dflash:k=7,stop=1,pf=look,w=1"
+    assert e.arm == "dflash:k=7,stop=1,pf=look,w=1,v=1,b=1"
     e.before_turn(True)                                         # never measured
-    assert e.arm == "plain:pf=look,w=1"
+    assert e.arm == "plain:pf=look,w=1,v=1,b=1"
     e.before_turn(False)
     held = e.stopper
     assert tick() is None
@@ -426,8 +427,8 @@ def test_fast_engine_chooses_and_shrinks(monkeypatch):
     assert tick() is None
     state["available"] = 9e9
     e = make(sampled=True)
-    assert e.size == "small" and set(FakeArms.made.arms) == {"plain:pf=look,w=1", "plain:pf=look,w=1,g=3"} and not e.notes
-    assert make().size == "small" and "dflash:k=7,stop=1,pf=look,w=1" in FakeArms.made.arms
+    assert e.size == "small" and set(FakeArms.made.arms) == {"plain:pf=look,w=1,v=1,b=1", "plain:pf=look,w=1,g=8,f=1,v=1,b=1"} and not e.notes
+    assert make().size == "small" and "dflash:k=7,stop=1,pf=look,w=1,v=1,b=1" in FakeArms.made.arms
     e = make(memory="large")
     state["available"] = 1e9
     assert e.size == "large" and tick() is None and tick() is None and e.size == "large"           # asked for: only swapping counts
@@ -437,7 +438,7 @@ def test_fast_engine_chooses_and_shrinks(monkeypatch):
     assert tick() and e.size == "small"
     monkeypatch.setattr(profiles, "LOOKAHEAD_MAPS", cli.Path("/nowhere"))
     e = make()
-    assert e.arm == "plain:w=1" and len(e.notes) == 1
+    assert e.arm == "plain:w=1,v=1,b=1" and len(e.notes) == 1
 
 
 # ------------------------------------------------------------------------------------------ the terminal

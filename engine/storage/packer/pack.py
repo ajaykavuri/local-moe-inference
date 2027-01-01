@@ -133,14 +133,16 @@ def build_packed(source_manifest: dict, ckpt_path: Path, out_dir: Path, *, progr
 class PackedStore:
     """Same read interface as engine.storage.io.store.ExpertStore, one preadv per expert."""
 
+    FORMAT = FORMAT
+
     def __init__(self, packed_dir: str | Path, *, ckpt_path: str | Path | None = None, nocache: bool = True,
                  verify: str = "auto"):
         """verify: "auto" = packed files' size + mtime, and the source shards' size + HF-blob SHA;
         "full" = also recompute every packed file's SHA-256; "size" = sizes only."""
         self.path = Path(packed_dir)
         self.manifest = json.loads((self.path / "manifest.json").read_text())
-        if self.manifest.get("format") != FORMAT:
-            raise StoreIntegrityError(f"{self.path}: not a {FORMAT} store")
+        if self.manifest.get("format") != self.FORMAT:
+            raise StoreIntegrityError(f"{self.path}: not a {self.FORMAT} store")
         self.num_experts = self.manifest["num_experts"]
         self.nbytes = self.manifest["expert_nbytes"]
         self.roles = tuple(r["role"] for r in self.manifest["roles"])
