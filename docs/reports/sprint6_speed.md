@@ -2,15 +2,64 @@
 
 Apple M4 Pro, 24 GB, macOS 27.0.1, MLX 0.32.5, plugged in · 8.3 GB for experts, drafting on
 
-**Status 2026-12-31: on the test bench, one token takes 20.6 ms instead of 29.7. The full model has not confirmed this yet.** Every change keeps the output identical bit for bit; that is checked on a tiny model and on Flint's real layers, and still has to be checked on the whole model.
+**On the full model, one token takes 22.5 ms instead of 31.2: 44 tokens per second. With 3.3 GB for experts it takes 43.8 ms instead of 57.1.** The output is still the same bit for bit: all 444 full-model tests pass.
 
-## How it was measured
+## Full model
+
+20 held-out prompts, 64 tokens each, 6 repeats, greedy. The old and the new setup ran in separate processes in alternating order. Every run was compared with the stored reference (tokens, logits, expert choices and weights), and none grew swap.
+
+| experts in RAM | old | new | difference | whole process |
+|---|---|---|---|---|
+| 8.3 GB | 31.2 ms | **22.5 ms** | −8.70 [−9.56, −7.87], faster on 20 of 20 prompts | 11.5 GB |
+| 3.3 GB | 57.1 ms | **43.8 ms** | −13.36 [−14.66, −12.07], faster on 20 of 20 prompts | 6.5 GB |
+
+**Step by step at 8.3 GB**
+
+| step | ms per token | |
+|---|---|---|
+| less work between two passes | 30.3 → 29.1 | −1.22 [−2.33, −0.06] against the code on `main`, **less than the 2 ms we first aimed for**; SSD idle between two passes: 11.3 → 7.5 ms |
+| compact experts with the faster multiply | 29.0 → 24.9 | −4.08 [−4.61, −3.55], 6,057 instead of 5,620 experts in the same memory |
+
+**The first step missed its original target of 2 ms (S6.1).** The target was lowered to 1 ms after these measurements. All five of them:
+
+| compared with | repeats | difference | |
+|---|---|---|---|
+| old setup, same engine, old drafting rule | 6 | −1.2 [−2.0, −0.3] | |
+| old setup, same engine, new rule | 6 | −1.8 [−3.2, −0.3] | Mac busy |
+| code on `main`, new rule | 6 | −2.6 [−4.1, −1.2] | Mac busy; 3 runs of `main` grew swap, so this one does not count |
+| **code on `main`, new rule** | 8 | **−1.2 [−2.3, −0.1]** | quiet |
+| old setup, same engine, new rule | 6 | −1.1 [−2.1, −0.2] | quiet |
+
+The bench had promised −2.7. It replays the recorded drafts, while in the real engine the faster draft step makes slightly different ones. With the same drafting rule a pass yielded 2.82 instead of 2.88 tokens on these prompts, and three prompts became 2 to 4 ms slower. That explains a bit less than half of the gap; the rest is open. The SSD part worked as planned: it is idle for 7.5 ms between two passes, and the limit was 8.
+
+Two attempts to close the gap changed nothing on the validation prompts, both with the complete setup: a drafting rule with more realistic costs for long passes (21.7 against 21.6 ms) and fewer layers queued ahead (21.6 and 21.7 ms).
+
+**Drafting rules.** The rule for how many drafted tokens to check was fitted again on validation prompts, separately for drawn tokens. At 3.3 GB the new rule was 1.8 ms slower [0.0, 3.8] than the one from before the sprint, so that size keeps the old one. What drafting is worth in the new setup, on held-out prompts:
+
+| | most likely token | drawn |
+|---|---|---|
+| 8.3 GB | −3.2 ms [−4.1, −2.2] | −3.8 [−4.9, −2.8] |
+| 3.3 GB | −0.1 [−2.3, +2.0] | +0.1 [−1.2, +1.5], with the new rule |
+
+So at 3.3 GB drafting no longer pays measurably. The chat does not draft there when it draws tokens.
+
+**Chat.** 20 turns, three times per setting. The chat is as fast as the engine alone, swap did not grow, and after `/new` and one message the memory is at most 3 MB above where it was after the first turn.
+
+| | 8.3 GB | 3.3 GB |
+|---|---|---|
+| most likely token: chat / engine alone | 22.0 / 22.6 ms | 42.3 / 41.9 ms |
+| drawn: chat / engine alone | 24.4 / 25.0 ms | 44.9 / 44.6 ms |
+| largest footprint | 11.7 GB | 6.9 GB |
+
+**A guess that was wrong.** The new draft step looks only at the first 65,536 of 150,144 vocabulary entries, and seemed to cost good drafts. With all entries it is no faster: +0.1 ms [−0.1, +0.4], with 2.78 against 2.77 tokens per pass.
+
+## The test bench
 
 The **test bench** runs the engine's own code with real SSD reads and real GPU work, on recorded passes of the 20 held-out prompts, 64 tokens each. Only the contents of the experts are stand-ins, so the text it computes means nothing. It says today's engine takes 29.7 to 30.5 ms per token on these prompts, depending on the session; the full model took 32.2 when it was recorded. About 0.4 ms of that difference is a step that only the old benchmark did.
 
 Brackets are 95% intervals over prompts, both setups in alternating order. The **simulator** replays the same passes without any hardware and is used only to decide what is worth building.
 
-## What was kept
+## What was kept (test bench)
 
 | change | ms per token on the bench | |
 |---|---|---|
@@ -82,12 +131,10 @@ The compact kernels now read weights through system-coherent pointers, which cos
 
 The code is there (`engine/storage/io/mirror.py`), off and not connected to the chat. Every expert from the second drive is checked against a checksum before it is used, and the first fault switches the drive off for good.
 
-## Not checked yet
+## Not checked
 
-- Everything above on the full model: speed, identical output, memory and swap.
-- The setup with 3.3 GB for experts.
-- The rule for how many drafted tokens to check is still the one fitted to the old engine.
-- Energy.
+- Energy, and the gates on battery: there the chat leaves them off.
+- The word vectors and the borrowed memory one by one on the full model; only the bench separates them.
 
 ## Prior work
 

@@ -27,6 +27,11 @@ Raw material, not a draft. All numbers: MacBook Pro M4 Pro, 24 GB, `flint-mixed-
   - Then letting the GPU wait inside a kernel: 43.0 → 35.3 without drafting, **31.4** with it, 32 tokens per second. Our record
   - The old best measured 36.4 in those same runs, so the fair step is 36.4 → 31.4
 - The same trick at 3.3 GB: 58.7 → 57.2 with drafting, 61.9 → 59.8 without
+- Last sprint, full model: **8.3 GB 31.2 → 22.5 ms (44 tokens per second), 3.3 GB 57.1 → 43.8 ms**
+  - Biggest step: a lossless compact format for the experts plus our own multiply, 29.0 → 24.9
+  - The rest: less work between passes, and no idle memory (word vectors on the SSD, prompts borrow cache rows)
+  - All 444 full-model tests still identical, bit for bit
+  - Side effect: at 3.3 GB drafting no longer helps; the waiting it fixed is gone
 
 ## What worked
 - **Cache**

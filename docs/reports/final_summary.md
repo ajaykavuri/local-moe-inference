@@ -1,14 +1,12 @@
 # Final summary: Flint on a 24 GB Mac
 
-**Draft, 2026-12-31. Still open: Sprint 6 on the full model.** Everything else is final.
-
 Recursive Flint, `mlx-community/flint-mixed-3-4bit` @ `b1c3058` (17.8 GB) · MacBook Pro, Apple M4 Pro, 24 GB, macOS 27.0.1, MLX 0.32.5
 
 ## In short
 
 - Flint runs with about a third or two thirds of the memory it needs fully loaded, and gives **the same output bit for bit**.
-- With 3.3 GB for experts (about 6.5 GB for the whole process), a token takes 57 ms. With 8.3 GB (about 11.5 GB), it takes 31 ms. Fully loaded, it takes 14 ms and 18.7 GB. The first version that read every expert from the SSD took 567 ms.
-- Sprint 6 brings the 8.3 GB setup from 29.7 to 20.6 ms on a test bench. *Full model: not measured yet.*
+- With 3.3 GB for experts (about 6.5 GB for the whole process), a token takes 44 ms. With 8.3 GB (about 11.5 GB), it takes 22.5 ms, or 44 tokens per second. Fully loaded, it takes 14 ms and 18.7 GB. The first version that read every expert from the SSD took 567 ms.
+- The last sprint brought the 8.3 GB setup from 31.2 to 22.5 ms and the 3.3 GB setup from 57.1 to 43.8 ms.
 
 ## The research question
 
@@ -58,7 +56,7 @@ The raw data are in git at commit `7df5630`, under `reports/data/`. For example:
 | Drafting with a small model, looking two layers ahead | 3.3 GB: 95 → 57 ms; 8.3 GB: 36 ms | [drafting](sprint4_drafting.md) |
 | The GPU waits for experts inside a kernel | 8.3 GB: 36.4 → 31.4 ms | [gates](gpu_handoff.md) |
 | Chat in the terminal | as fast as the engine alone | [chat](sprint5_chat.md) |
-| Sprint 6: shorter pauses, smaller experts, no idle memory | test bench: 29.7 → 20.6 ms; **full model open** | [Sprint 6](sprint6_speed.md) |
+| Sprint 6: shorter pauses, smaller experts, no idle memory | 8.3 GB: 31.2 → 22.5 ms; 3.3 GB: 57.1 → 43.8 ms | [Sprint 6](sprint6_speed.md) |
 
 **Did not work:** evicting by what drafts will need ([report](sprint4_eviction.md)), drafting inside the SSD waits ([report](sprint4_drafting.md)), predicting experts from the draft model ([report](sprint4_draft_experts.md)), drafting on the Neural Engine ([Sprint 4](sprint4_ane_draft.md), [Sprint 6](sprint6_speed.md)).
 
@@ -66,6 +64,6 @@ The raw data are in git at commit `7df5630`, under `reports/data/`. For example:
 
 - One machine, one model, one user. Whether the results carry over to other models was only researched, not tested ([report](model_agnosticism.md)).
 - **Nemotron 3 Nano was postponed.** It was meant to show whether the findings hold for a model with Mamba layers. That question is open.
-- Speeds were measured plugged in and with the most likely token. Drawn tokens gain less from drafting.
+- Speeds were measured plugged in and with the most likely token. Drawn tokens are about 2 ms slower at 8.3 GB.
 - The fastest setups rely on Metal features that Apple does not document.
 - Most of the ideas are known from papers. The reports name them.

@@ -2,7 +2,7 @@
 
 [Plan and status](SPRINTS.md) · [notes for the blog](blog_notes.md)
 
-**[Final summary](reports/final_summary.md)** (Sprint 6 on the full model is still open)
+**[Final summary](reports/final_summary.md)**
 
 ## Speed
 
